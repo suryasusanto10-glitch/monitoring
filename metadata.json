@@ -1,0 +1,6 @@
+{
+  "name": "Gresik Collection Intelligence",
+  "description": "Sistem monitoring dan analisis operasional penagihan cabang Gresik berbasis workbook Excel 26 sheet dengan kontrol kualitas data, KPI, peta kunjungan, dan hak akses berbasis peran.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
