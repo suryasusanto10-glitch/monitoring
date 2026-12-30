@@ -19,7 +19,7 @@ import { VisitsMapView } from './components/views/VisitsMapView';
 import { AppProvider, useApp } from './context/AppContext';
 
 function WorkspaceRouter() {
-  const { ready, profile, completeAuth, activeSection, isLoadingData, dataError } = useApp();
+  const { ready, profile, authNotice, completeAuth, activeSection, isLoadingData, dataError } = useApp();
 
   if (!ready) {
     return (
@@ -30,7 +30,7 @@ function WorkspaceRouter() {
   }
 
   if (!profile) {
-    return <LoginScreen onAuthenticated={completeAuth} />;
+    return <LoginScreen onAuthenticated={completeAuth} notice={authNotice} />;
   }
 
   const renderView = () => {

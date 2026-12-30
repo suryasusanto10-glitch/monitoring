@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { db } from './db.ts';
+import { dbGet, dbRun } from './db.ts';
 import { hashPassword } from './auth.ts';
 import type { UserRole } from '../types/collection.ts';
 
@@ -12,7 +12,7 @@ interface StaffSeedEntry {
 }
 
 // Initial branch staff accounts provided by the branch administrator.
-// Passwords are stored server-side only and hashed with scrypt before saving to SQLite.
+// Passwords are stored server-side only and hashed with scrypt before saving to the database.
 const INITIAL_STAFF: StaffSeedEntry[] = [
   { displayName: 'Maftuhin', username: 'maftuhin', password: 'P4xN8b', role: 'admin', collectorName: 'Maftuhin' },
   { displayName: 'Tirta Eka Prastyo', username: 'tirta.prastyo', password: 'R9cT3w', role: 'admin', collectorName: 'Tirta Eka Prastyo' },
@@ -27,37 +27,39 @@ const INITIAL_STAFF: StaffSeedEntry[] = [
   { displayName: 'Umul Sudarmaji', username: 'umul.sudarmaji', password: 'Z4nH8v', role: 'kolektor', collectorName: 'Umul Sudarmaji' },
 ];
 
-export function seedInitialStaff(): number {
-  const findByUsername = db.prepare(`SELECT uid FROM users WHERE LOWER(username) = ?`);
-  const insertUser = db.prepare(`
-    INSERT INTO users (
-      uid, email, username, display_name, password_hash, role, status, collector_name, branch, created_at, updated_at
-    )
-    VALUES (?, ?, ?, ?, ?, ?, 'active', ?, 'Gresik', ?, ?)
-  `);
-
+export async function seedInitialStaff(): Promise<number> {
   let inserted = 0;
   const now = new Date().toISOString();
 
   for (const staff of INITIAL_STAFF) {
     const cleanUsername = staff.username.trim().toLowerCase();
-    const existing = findByUsername.get(cleanUsername) as { uid: string } | undefined;
+    const existing = await dbGet<{ uid: string }>(
+      `SELECT uid FROM users WHERE LOWER(username) = ?`,
+      [cleanUsername]
+    );
     if (existing) continue;
 
-    // Legacy SQLite column `email` has UNIQUE NOT NULL; keep an internal non-email-login key there.
+    // Legacy column `email` has UNIQUE NOT NULL; keep an internal non-email-login key there.
     const internalKey = `user:${cleanUsername}`;
     const uid = `usr_${crypto.createHash('sha256').update(cleanUsername).digest('hex').slice(0, 12)}`;
     const passwordHash = hashPassword(staff.password);
-    insertUser.run(
-      uid,
-      internalKey,
-      cleanUsername,
-      staff.displayName,
-      passwordHash,
-      staff.role,
-      staff.collectorName,
-      now,
-      now
+    await dbRun(
+      `INSERT INTO users (
+        uid, email, username, display_name, password_hash, role, status, collector_name, branch, created_at, updated_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, 'active', ?, 'Gresik', ?, ?)
+      ON CONFLICT (uid) DO NOTHING`,
+      [
+        uid,
+        internalKey,
+        cleanUsername,
+        staff.displayName,
+        passwordHash,
+        staff.role,
+        staff.collectorName,
+        now,
+        now,
+      ]
     );
     inserted += 1;
   }

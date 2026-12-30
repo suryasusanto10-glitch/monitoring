@@ -1,14 +1,28 @@
 import crypto from 'node:crypto';
-import express, { type Request, type Response } from 'express';
-import { db, bumpDataRevision, getDataRevision, withTransaction } from './db.ts';
+import express, { type Request, type Response, type NextFunction } from 'express';
+import {
+  DB_DRIVER,
+  IS_EPHEMERAL_STORAGE,
+  bumpDataRevision,
+  dbAll,
+  dbGet,
+  dbRun,
+  dbRunBatchInsert,
+  ensureDbSchema,
+  getDataRevision,
+  withTransaction,
+  type SqlParam,
+} from './db.ts';
 import { seedInitialStaff } from './seedStaff.ts';
 import {
+  clearSessionCookie,
   createSession,
   hashPassword,
   requireAuth,
   requireRole,
   revokeSession,
   rowToUserProfile,
+  setSessionCookie,
   verifyPassword,
   writeServerAuditLog,
   type AuthenticatedRequest,
@@ -46,13 +60,63 @@ import type {
   UserStatus,
 } from '../types/collection.ts';
 
-
 const VALID_ROLES = new Set<UserRole>(['admin', 'kacab', 'kanit', 'kolektor', 'viewer']);
 const VALID_STATUSES = new Set<UserStatus>(['active', 'inactive', 'pending']);
 const USERNAME_PATTERN = /^[a-z0-9._-]{3,40}$/;
+const MAX_CHUNK_ITEMS = 2500;
+const MAX_PART_RESPONSE_BYTES = 1_400_000;
+const VALID_CHUNK_KINDS = new Set([
+  'summaryRows',
+  'contracts',
+  'previousContracts',
+  'visits',
+  'kpiRecords',
+  'qualityIssues',
+]);
+
+let bootstrapPromise: Promise<void> | null = null;
+
+function ensureBootstrapped(): Promise<void> {
+  if (bootstrapPromise) return bootstrapPromise;
+  bootstrapPromise = (async () => {
+    await ensureDbSchema();
+    await seedInitialStaff();
+  })().catch((err) => {
+    bootstrapPromise = null;
+    throw err;
+  });
+  return bootstrapPromise;
+}
+
+function dedupeByKey<T>(items: T[], getKey: (item: T) => string): T[] {
+  const map = new Map<string, T>();
+  for (const item of items) {
+    map.set(getKey(item), item);
+  }
+  return Array.from(map.values());
+}
+
+const CONTRACT_COLUMNS = [
+  'import_id', 'contract_no', 'contract_key', 'customer_initials', 'customer_name',
+  'billing_address', 'phone', 'lkp_comments', 'employment_info', 'residence_status',
+  'period_label', 'product', 'customer_category', 'bucket_awal', 'bucket_aktual',
+  'bucket_prediksi', 'bucket_closing', 'os_pokok', 'os_pokok_awal', 'angs_tertunggak',
+  'amount_paid', 'overdue_days', 'od_prediksi', 'angsuran_ke', 'tenor', 'due_date',
+  'paid_date', 'paid_type', 'aro', 'arh', 'fac1', 'fac2', 'fa_cor', 'sc', 'collector',
+  'classification', 'delq_code', 'status_kontrak', 'status_pembayaran',
+  'kecamatan', 'kelurahan', 'handling_status', 'operational_update_date',
+  'officer_note', 'visit_result', 'follow_up_action', 'extra_note',
+  'source_sheet', 'has_duplicate', 'is_paid_off', 'version',
+  'updated_by_uid', 'updated_by_name', 'updated_at',
+];
+
+const CONTRACT_PLACEHOLDER = `(${CONTRACT_COLUMNS.map(() => '?').join(', ')})`;
+const CONTRACT_UPDATE_CLAUSE = `ON CONFLICT (import_id, contract_no) DO UPDATE SET ${CONTRACT_COLUMNS
+  .filter((c) => c !== 'import_id' && c !== 'contract_no')
+  .map((c) => `${c} = excluded.${c}`)
+  .join(', ')}`;
 
 export function createApiApp() {
-  seedInitialStaff();
   const app = express();
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
@@ -60,19 +124,43 @@ export function createApiApp() {
   const standardJson = express.json({ limit: '2mb' });
   const importJson = express.json({ limit: '50mb' });
 
+  // Ensure schema and staff accounts are ready before handling any /api request.
+  app.use('/api', async (_req: Request, res: Response, next: NextFunction) => {
+    try {
+      await ensureBootstrapped();
+      next();
+    } catch (err) {
+      console.error('Database initialization error:', err);
+      res.status(500).json({ error: 'Gagal menghubungkan ke database server.' });
+    }
+  });
+
   // Basic health probe
-  app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true, revision: getDataRevision() });
+  app.get('/api/health', async (_req: Request, res: Response) => {
+    try {
+      res.json({
+        ok: true,
+        revision: await getDataRevision(),
+        driver: DB_DRIVER,
+        persistent: !IS_EPHEMERAL_STORAGE,
+      });
+    } catch {
+      res.status(500).json({ ok: false, error: 'Database tidak dapat diakses.' });
+    }
   });
 
   // --- AUTH ROUTES ---
-  app.get('/api/auth/status', standardJson, (_req: Request, res: Response) => {
-    const countRow = db.prepare(`SELECT COUNT(*) AS cnt FROM users`).get() as { cnt: number };
-    const needsSetup = (countRow?.cnt || 0) === 0;
-    res.json({ needsSetup });
+  app.get('/api/auth/status', standardJson, async (_req: Request, res: Response) => {
+    try {
+      const countRow = await dbGet<{ cnt: string | number }>(`SELECT COUNT(*) AS cnt FROM users`);
+      const needsSetup = (Number(countRow?.cnt) || 0) === 0;
+      res.json({ needsSetup });
+    } catch {
+      res.status(500).json({ error: 'Gagal memeriksa status akun.' });
+    }
   });
 
-  app.post('/api/auth/setup', standardJson, (req: Request, res: Response) => {
+  app.post('/api/auth/setup', standardJson, async (req: Request, res: Response) => {
     try {
       const { username, displayName, password } = (req.body || {}) as {
         username?: string;
@@ -96,21 +184,22 @@ export function createApiApp() {
         return;
       }
 
-      const result = withTransaction(() => {
-        const countRow = db.prepare(`SELECT COUNT(*) AS cnt FROM users`).get() as { cnt: number };
-        if ((countRow?.cnt || 0) > 0) {
+      const result = await withTransaction(async () => {
+        const countRow = await dbGet<{ cnt: string | number }>(`SELECT COUNT(*) AS cnt FROM users`);
+        if ((Number(countRow?.cnt) || 0) > 0) {
           return null;
         }
         const uid = `usr_${crypto.randomBytes(6).toString('hex')}`;
         const now = new Date().toISOString();
         const passwordHash = hashPassword(cleanPass);
-        db.prepare(`
-          INSERT INTO users (uid, email, username, display_name, password_hash, role, status, collector_name, branch, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, 'admin', 'active', ?, 'Gresik', ?, ?)
-        `).run(uid, `user:${cleanUsername}`, cleanUsername, cleanName, passwordHash, cleanName, now, now);
+        await dbRun(
+          `INSERT INTO users (uid, email, username, display_name, password_hash, role, status, collector_name, branch, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'admin', 'active', ?, 'Gresik', ?, ?)`,
+          [uid, `user:${cleanUsername}`, cleanUsername, cleanName, passwordHash, cleanName, now, now]
+        );
 
-        const session = createSession(uid);
-        writeServerAuditLog({
+        const session = await createSession(uid);
+        await writeServerAuditLog({
           actorUid: uid,
           actorName: cleanName,
           actorRole: 'admin',
@@ -119,21 +208,22 @@ export function createApiApp() {
           resourceId: uid,
           summary: 'Inisialisasi akun Administrator pertama cabang Gresik.',
         });
-        const userRow = db.prepare(`SELECT * FROM users WHERE uid = ?`).get(uid) as Record<string, unknown>;
-        return { token: session.token, expiresAt: session.expiresAt, user: rowToUserProfile(userRow) };
+        const userRow = await dbGet<Record<string, unknown>>(`SELECT * FROM users WHERE uid = ?`, [uid]);
+        return { token: session.token, expiresAt: session.expiresAt, user: rowToUserProfile(userRow!) };
       });
 
       if (!result) {
         res.status(409).json({ error: 'Akun staf sudah tersedia. Silakan masuk menggunakan username dan kata sandi Anda.' });
         return;
       }
+      setSessionCookie(req, res, result.token);
       res.status(201).json(result);
     } catch {
       res.status(500).json({ error: 'Gagal menyiapkan akun Administrator.' });
     }
   });
 
-  app.post('/api/auth/login', standardJson, (req: Request, res: Response) => {
+  app.post('/api/auth/login', standardJson, async (req: Request, res: Response) => {
     try {
       const { username, password } = (req.body || {}) as { username?: string; password?: string };
       const cleanUsername = String(username || '').trim().toLowerCase();
@@ -145,8 +235,9 @@ export function createApiApp() {
       }
 
       const row = cleanUsername.includes('@')
-        ? (db.prepare(`SELECT * FROM users WHERE LOWER(email) = ?`).get(cleanUsername) as Record<string, unknown> | undefined)
-        : (db.prepare(`SELECT * FROM users WHERE LOWER(username) = ?`).get(cleanUsername) as Record<string, unknown> | undefined);
+        ? await dbGet<Record<string, unknown>>(`SELECT * FROM users WHERE LOWER(email) = ?`, [cleanUsername])
+        : await dbGet<Record<string, unknown>>(`SELECT * FROM users WHERE LOWER(username) = ?`, [cleanUsername]);
+
       if (!row || !verifyPassword(cleanPass, String(row.password_hash))) {
         res.status(401).json({ error: 'Username atau kata sandi tidak sesuai.' });
         return;
@@ -157,8 +248,8 @@ export function createApiApp() {
       }
 
       const user = rowToUserProfile(row);
-      const session = createSession(user.uid);
-      writeServerAuditLog({
+      const session = await createSession(user.uid);
+      await writeServerAuditLog({
         actorUid: user.uid,
         actorName: user.displayName,
         actorRole: user.role,
@@ -166,32 +257,47 @@ export function createApiApp() {
         resourceType: 'session',
         summary: `Login ke sistem pusat (${user.role}).`,
       });
+      setSessionCookie(req, res, session.token);
       res.json({ token: session.token, expiresAt: session.expiresAt, user });
-    } catch {
+    } catch (err) {
+      console.error('Login error:', err);
       res.status(500).json({ error: 'Terjadi kesalahan saat memproses login.' });
     }
   });
 
-  app.get('/api/auth/me', standardJson, requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    res.json({ user: req.user, revision: getDataRevision() });
+  app.get('/api/auth/me', standardJson, requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      res.json({ user: req.user, revision: await getDataRevision() });
+    } catch {
+      res.status(500).json({ error: 'Gagal memuat profil pengguna.' });
+    }
   });
 
-  app.post('/api/auth/logout', standardJson, requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    if (req.tokenHash) revokeSession(req.tokenHash);
-    res.json({ ok: true });
+  app.post('/api/auth/logout', standardJson, requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      if (req.tokenHash) await revokeSession(req.tokenHash);
+      clearSessionCookie(req, res);
+      res.json({ ok: true });
+    } catch {
+      res.status(500).json({ error: 'Gagal memproses keluar sesi.' });
+    }
   });
 
   // --- USERS & RBAC (Admin only) ---
-  app.get('/api/users', standardJson, requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    if (!canManageRoles(req.user?.role)) {
-      res.json({ users: req.user ? [req.user] : [] });
-      return;
+  app.get('/api/users', standardJson, requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      if (!canManageRoles(req.user?.role)) {
+        res.json({ users: req.user ? [req.user] : [] });
+        return;
+      }
+      const rows = await dbAll<Record<string, unknown>>(`SELECT * FROM users ORDER BY created_at ASC`);
+      res.json({ users: rows.map(rowToUserProfile) });
+    } catch {
+      res.status(500).json({ error: 'Gagal memuat daftar pengguna.' });
     }
-    const rows = db.prepare(`SELECT * FROM users ORDER BY created_at ASC`).all() as Record<string, unknown>[];
-    res.json({ users: rows.map(rowToUserProfile) });
   });
 
-  app.post('/api/users', standardJson, requireAuth, requireRole('admin'), (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/users', standardJson, requireAuth, requireRole('admin'), async (req: AuthenticatedRequest, res: Response) => {
     try {
       const { username, displayName, password, role, collectorName } = (req.body || {}) as {
         username?: string;
@@ -222,9 +328,10 @@ export function createApiApp() {
         return;
       }
 
-      const existing = db
-        .prepare(`SELECT uid FROM users WHERE LOWER(username) = ? OR LOWER(email) = ?`)
-        .get(cleanUsername, `user:${cleanUsername}`);
+      const existing = await dbGet<{ uid: string }>(
+        `SELECT uid FROM users WHERE LOWER(username) = ? OR LOWER(email) = ?`,
+        [cleanUsername, `user:${cleanUsername}`]
+      );
       if (existing) {
         res.status(409).json({ error: 'Username tersebut sudah terdaftar.' });
         return;
@@ -232,22 +339,23 @@ export function createApiApp() {
 
       const uid = `usr_${crypto.randomBytes(6).toString('hex')}`;
       const now = new Date().toISOString();
-      db.prepare(`
-        INSERT INTO users (uid, email, username, display_name, password_hash, role, status, collector_name, branch, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, 'active', ?, 'Gresik', ?, ?)
-      `).run(
-        uid,
-        `user:${cleanUsername}`,
-        cleanUsername,
-        cleanName,
-        hashPassword(cleanPass),
-        cleanRole,
-        String(collectorName || cleanName).trim(),
-        now,
-        now
+      await dbRun(
+        `INSERT INTO users (uid, email, username, display_name, password_hash, role, status, collector_name, branch, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'active', ?, 'Gresik', ?, ?)`,
+        [
+          uid,
+          `user:${cleanUsername}`,
+          cleanUsername,
+          cleanName,
+          hashPassword(cleanPass),
+          cleanRole,
+          String(collectorName || cleanName).trim(),
+          now,
+          now,
+        ]
       );
 
-      writeServerAuditLog({
+      await writeServerAuditLog({
         actorUid: req.user!.uid,
         actorName: req.user!.displayName,
         actorRole: req.user!.role,
@@ -257,14 +365,14 @@ export function createApiApp() {
         summary: `Menambahkan akun staf ${cleanName} (${cleanUsername}, ${cleanRole}).`,
       });
 
-      const row = db.prepare(`SELECT * FROM users WHERE uid = ?`).get(uid) as Record<string, unknown>;
-      res.status(201).json({ user: rowToUserProfile(row) });
+      const row = await dbGet<Record<string, unknown>>(`SELECT * FROM users WHERE uid = ?`, [uid]);
+      res.status(201).json({ user: rowToUserProfile(row!) });
     } catch {
       res.status(500).json({ error: 'Gagal menambahkan akun staf.' });
     }
   });
 
-  app.patch('/api/users/:uid', standardJson, requireAuth, requireRole('admin'), (req: AuthenticatedRequest, res: Response) => {
+  app.patch('/api/users/:uid', standardJson, requireAuth, requireRole('admin'), async (req: AuthenticatedRequest, res: Response) => {
     try {
       const targetUid = String(req.params.uid || '');
       const { role, status, collectorName, newPassword } = (req.body || {}) as {
@@ -273,7 +381,7 @@ export function createApiApp() {
         collectorName?: string;
         newPassword?: string;
       };
-      const existing = db.prepare(`SELECT * FROM users WHERE uid = ?`).get(targetUid) as Record<string, unknown> | undefined;
+      const existing = await dbGet<Record<string, unknown>>(`SELECT * FROM users WHERE uid = ?`, [targetUid]);
       if (!existing) {
         res.status(404).json({ error: 'Pengguna tidak ditemukan.' });
         return;
@@ -290,18 +398,20 @@ export function createApiApp() {
 
       const now = new Date().toISOString();
       if (newPassword && String(newPassword).length >= 6) {
-        db.prepare(`
-          UPDATE users SET role = ?, status = ?, collector_name = ?, password_hash = ?, updated_at = ?
-          WHERE uid = ?
-        `).run(nextRole, nextStatus, nextCollector, hashPassword(String(newPassword)), now, targetUid);
+        await dbRun(
+          `UPDATE users SET role = ?, status = ?, collector_name = ?, password_hash = ?, updated_at = ?
+           WHERE uid = ?`,
+          [nextRole, nextStatus, nextCollector, hashPassword(String(newPassword)), now, targetUid]
+        );
       } else {
-        db.prepare(`
-          UPDATE users SET role = ?, status = ?, collector_name = ?, updated_at = ?
-          WHERE uid = ?
-        `).run(nextRole, nextStatus, nextCollector, now, targetUid);
+        await dbRun(
+          `UPDATE users SET role = ?, status = ?, collector_name = ?, updated_at = ?
+           WHERE uid = ?`,
+          [nextRole, nextStatus, nextCollector, now, targetUid]
+        );
       }
 
-      writeServerAuditLog({
+      await writeServerAuditLog({
         actorUid: req.user!.uid,
         actorName: req.user!.displayName,
         actorRole: req.user!.role,
@@ -311,70 +421,92 @@ export function createApiApp() {
         summary: `Memperbarui akses ${String(existing.display_name)}: peran ${nextRole}, status ${nextStatus}.`,
       });
 
-      const updated = db.prepare(`SELECT * FROM users WHERE uid = ?`).get(targetUid) as Record<string, unknown>;
-      res.json({ user: rowToUserProfile(updated) });
+      const updated = await dbGet<Record<string, unknown>>(`SELECT * FROM users WHERE uid = ?`, [targetUid]);
+      res.json({ user: rowToUserProfile(updated!) });
     } catch {
       res.status(500).json({ error: 'Gagal memperbarui pengguna.' });
     }
   });
 
   // --- DATASET REVISION & IMPORTS ---
-  app.get('/api/dataset/revision', standardJson, requireAuth, (_req: AuthenticatedRequest, res: Response) => {
-    const latest = db.prepare(`SELECT import_id FROM workbook_imports WHERE status != 'importing' ORDER BY imported_at DESC LIMIT 1`).get() as { import_id: string } | undefined;
-    res.json({
-      revision: getDataRevision(),
-      latestImportId: latest?.import_id || '',
-    });
+  app.get('/api/dataset/revision', standardJson, requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
+    try {
+      const latest = await dbGet<{ import_id: string }>(
+        `SELECT import_id FROM workbook_imports WHERE status != 'importing' ORDER BY imported_at DESC LIMIT 1`
+      );
+      res.json({
+        revision: await getDataRevision(),
+        latestImportId: latest?.import_id || '',
+      });
+    } catch {
+      res.status(500).json({ error: 'Gagal memeriksa revisi data.' });
+    }
   });
 
-  app.get('/api/imports', standardJson, requireAuth, (_req: AuthenticatedRequest, res: Response) => {
-    const rows = db.prepare(`SELECT * FROM workbook_imports WHERE status != 'importing' ORDER BY imported_at DESC`).all() as Record<string, unknown>[];
-    res.json({ imports: rows.map(rowToImport), revision: getDataRevision() });
+  app.get('/api/imports', standardJson, requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
+    try {
+      const rows = await dbAll<Record<string, unknown>>(
+        `SELECT * FROM workbook_imports WHERE status != 'importing' ORDER BY imported_at DESC`
+      );
+      res.json({ imports: rows.map(rowToImport), revision: await getDataRevision() });
+    } catch {
+      res.status(500).json({ error: 'Gagal memuat daftar periode impor.' });
+    }
   });
 
-  const MAX_CHUNK_ITEMS = 2500;
-  const MAX_PART_RESPONSE_BYTES = 1_400_000;
-  const VALID_CHUNK_KINDS = new Set([
-    'summaryRows',
-    'contracts',
-    'previousContracts',
-    'visits',
-    'kpiRecords',
-    'qualityIssues',
-  ]);
-
-  function insertWorkbookSheets(importId: string, sheets: ParsedWorkbookBundle['sheets']) {
-    const insSheet = db.prepare(`
-      INSERT OR REPLACE INTO workbook_sheets (
+  // --- BATCH INSERT HELPERS (compatible with both PostgreSQL & SQLite) ---
+  async function insertWorkbookSheets(importId: string, sheets: ParsedWorkbookBundle['sheets']) {
+    const deduped = dedupeByKey(sheets || [], (s) => s.sheetId);
+    const rows: SqlParam[][] = deduped.map((s) => [
+      importId, s.sheetId, s.sheetName, s.category, s.rowCount, s.colCount,
+      JSON.stringify(s.headers || []), s.errorCount, s.emptyCellCount,
+      s.hiddenRowCount, s.hiddenColCount, s.externalRefCount, s.parseStatus,
+    ]);
+    await dbRunBatchInsert(
+      `INSERT INTO workbook_sheets (
         import_id, sheet_id, sheet_name, category, row_count, col_count,
         headers_json, error_count, empty_cell_count, hidden_row_count,
         hidden_col_count, external_ref_count, parse_status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-    for (const s of sheets || []) {
-      insSheet.run(
-        importId, s.sheetId, s.sheetName, s.category, s.rowCount, s.colCount,
-        JSON.stringify(s.headers || []), s.errorCount, s.emptyCellCount,
-        s.hiddenRowCount, s.hiddenColCount, s.externalRefCount, s.parseStatus
-      );
-    }
+      )`,
+      `(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      rows,
+      `ON CONFLICT (import_id, sheet_id) DO UPDATE SET
+        sheet_name = excluded.sheet_name,
+        category = excluded.category,
+        row_count = excluded.row_count,
+        col_count = excluded.col_count,
+        headers_json = excluded.headers_json,
+        error_count = excluded.error_count,
+        empty_cell_count = excluded.empty_cell_count,
+        hidden_row_count = excluded.hidden_row_count,
+        hidden_col_count = excluded.hidden_col_count,
+        external_ref_count = excluded.external_ref_count,
+        parse_status = excluded.parse_status`,
+      50
+    );
   }
 
-  function insertSummaryRowsBatch(importId: string, rows: ParsedWorkbookBundle['summaryRows']) {
-    const insSummary = db.prepare(`
-      INSERT OR REPLACE INTO summary_rows (
-        import_id, row_id, sheet_name, row_index, values_json, formulas_json, has_error
-      ) VALUES (?, ?, ?, ?, ?, ?, ?)
-    `);
-    for (const sr of rows || []) {
-      insSummary.run(
-        importId, sr.rowId, sr.sheetName, sr.rowIndex,
-        JSON.stringify(sr.values || []), JSON.stringify(sr.formulas || []), sr.hasError ? 1 : 0
-      );
-    }
+  async function insertSummaryRowsBatch(importId: string, summaryRows: ParsedWorkbookBundle['summaryRows']) {
+    const deduped = dedupeByKey(summaryRows || [], (sr) => sr.rowId);
+    const rows: SqlParam[][] = deduped.map((sr) => [
+      importId, sr.rowId, sr.sheetName, sr.rowIndex,
+      JSON.stringify(sr.values || []), JSON.stringify(sr.formulas || []), sr.hasError ? 1 : 0,
+    ]);
+    await dbRunBatchInsert(
+      `INSERT INTO summary_rows (import_id, row_id, sheet_name, row_index, values_json, formulas_json, has_error)`,
+      `(?, ?, ?, ?, ?, ?, ?)`,
+      rows,
+      `ON CONFLICT (import_id, row_id) DO UPDATE SET
+        sheet_name = excluded.sheet_name,
+        row_index = excluded.row_index,
+        values_json = excluded.values_json,
+        formulas_json = excluded.formulas_json,
+        has_error = excluded.has_error`,
+      80
+    );
   }
 
-  function insertContractsBatch(
+  async function insertContractsBatch(
     importId: string,
     contracts: ParsedWorkbookBundle['contracts'],
     contractsPii: ParsedWorkbookBundle['contractsPii'] | undefined,
@@ -383,30 +515,10 @@ export function createApiApp() {
     actorName: string,
     now: string
   ) {
-    const insContract = db.prepare(`
-      INSERT OR REPLACE INTO contracts (
-        import_id, contract_no, contract_key, customer_initials, customer_name,
-        billing_address, phone, lkp_comments, employment_info, residence_status,
-        period_label, product, customer_category, bucket_awal, bucket_aktual,
-        bucket_prediksi, bucket_closing, os_pokok, os_pokok_awal, angs_tertunggak,
-        amount_paid, overdue_days, od_prediksi, angsuran_ke, tenor, due_date,
-        paid_date, paid_type, aro, arh, fac1, fac2, fa_cor, sc, collector,
-        classification, delq_code, status_kontrak, status_pembayaran,
-        kecamatan, kelurahan, handling_status, operational_update_date,
-        officer_note, visit_result, follow_up_action, extra_note,
-        source_sheet, has_duplicate, is_paid_off, version, updated_by_uid, updated_by_name, updated_at
-      ) VALUES (
-        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-        1, ?, ?, ?
-      )
-    `);
-    for (const c of contracts) {
+    const deduped = dedupeByKey(contracts || [], (c) => String(c.contractNo).toUpperCase());
+    const rows: SqlParam[][] = deduped.map((c) => {
       const pii = contractsPii?.[c.contractKey];
-      insContract.run(
+      return [
         importId,
         String(c.contractNo).toUpperCase(),
         c.contractKey,
@@ -457,68 +569,111 @@ export function createApiApp() {
         c.sourceSheet || 'ABR N',
         c.hasDuplicate ? 1 : 0,
         c.isPaidOff ? 1 : 0,
+        1,
         actorUid,
         actorName,
-        now
-      );
-    }
+        now,
+      ];
+    });
+    await dbRunBatchInsert(
+      `INSERT INTO contracts (${CONTRACT_COLUMNS.join(', ')})`,
+      CONTRACT_PLACEHOLDER,
+      rows,
+      CONTRACT_UPDATE_CLAUSE,
+      40
+    );
   }
 
-  function insertPreviousContractsBatch(importId: string, rows: ParsedWorkbookBundle['previousContracts']) {
-    const insPrev = db.prepare(`
-      INSERT OR REPLACE INTO previous_contracts (import_id, contract_key, contract_no, payload_json)
-      VALUES (?, ?, ?, ?)
-    `);
-    for (const pc of rows || []) {
-      insPrev.run(importId, pc.contractKey, String(pc.contractNo).toUpperCase(), JSON.stringify(pc));
-    }
+  async function insertPreviousContractsBatch(importId: string, prevList: ParsedWorkbookBundle['previousContracts']) {
+    const deduped = dedupeByKey(prevList || [], (pc) => pc.contractKey);
+    const rows: SqlParam[][] = deduped.map((pc) => [
+      importId, pc.contractKey, String(pc.contractNo).toUpperCase(), JSON.stringify(pc),
+    ]);
+    await dbRunBatchInsert(
+      `INSERT INTO previous_contracts (import_id, contract_key, contract_no, payload_json)`,
+      `(?, ?, ?, ?)`,
+      rows,
+      `ON CONFLICT (import_id, contract_key) DO UPDATE SET
+        contract_no = excluded.contract_no,
+        payload_json = excluded.payload_json`,
+      100
+    );
   }
 
-  function insertVisitsBatch(
+  async function insertVisitsBatch(
     importId: string,
     visits: ParsedWorkbookBundle['visits'],
     visitsPii: ParsedWorkbookBundle['visitsPii'] | undefined
   ) {
-    const insVisit = db.prepare(`
-      INSERT OR REPLACE INTO visits (
-        import_id, visit_id, contract_no, visit_date, collector, kecamatan,
-        lokasi_kunjungan, bertemu_dengan, status_konsumen, status_alamat,
-        bukti_pembayaran, info_pekerjaan, kasus_utama, layak_wo,
-        prediksi_penyelesaian, source_row, pii_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-    for (const v of visits || []) {
+    const deduped = dedupeByKey(visits || [], (v) => v.visitId);
+    const rows: SqlParam[][] = deduped.map((v) => {
       const vPii = visitsPii?.[v.visitId];
-      insVisit.run(
+      return [
         importId, v.visitId, v.contractNo ?? null, v.visitDate ?? null, v.collector ?? null,
         v.kecamatan ?? null, v.lokasiKunjungan ?? null, v.bertemuDengan ?? null,
         v.statusKonsumen ?? null, v.statusAlamat ?? null, v.buktiPembayaran ?? null,
         v.infoPekerjaan ?? null, v.kasusUtama ?? null, v.layakWo ?? null,
-        v.prediksiPenyelesaian ?? null, v.sourceRow || 0, vPii ? JSON.stringify(vPii) : null
-      );
-    }
+        v.prediksiPenyelesaian ?? null, v.sourceRow || 0, vPii ? JSON.stringify(vPii) : null,
+      ];
+    });
+    await dbRunBatchInsert(
+      `INSERT INTO visits (
+        import_id, visit_id, contract_no, visit_date, collector, kecamatan,
+        lokasi_kunjungan, bertemu_dengan, status_konsumen, status_alamat,
+        bukti_pembayaran, info_pekerjaan, kasus_utama, layak_wo,
+        prediksi_penyelesaian, source_row, pii_json
+      )`,
+      `(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      rows,
+      `ON CONFLICT (import_id, visit_id) DO UPDATE SET
+        contract_no = excluded.contract_no,
+        visit_date = excluded.visit_date,
+        collector = excluded.collector,
+        kecamatan = excluded.kecamatan,
+        lokasi_kunjungan = excluded.lokasi_kunjungan,
+        bertemu_dengan = excluded.bertemu_dengan,
+        status_konsumen = excluded.status_konsumen,
+        status_alamat = excluded.status_alamat,
+        bukti_pembayaran = excluded.bukti_pembayaran,
+        info_pekerjaan = excluded.info_pekerjaan,
+        kasus_utama = excluded.kasus_utama,
+        layak_wo = excluded.layak_wo,
+        prediksi_penyelesaian = excluded.prediksi_penyelesaian,
+        source_row = excluded.source_row,
+        pii_json = excluded.pii_json`,
+      60
+    );
   }
 
-  function insertKpiRecordsBatch(importId: string, rows: ParsedWorkbookBundle['kpiRecords']) {
-    const insKpi = db.prepare(`
-      INSERT OR REPLACE INTO kpi_records (import_id, kpi_id, payload_json) VALUES (?, ?, ?)
-    `);
-    for (const k of rows || []) {
-      insKpi.run(importId, k.kpiId, JSON.stringify(k));
-    }
+  async function insertKpiRecordsBatch(importId: string, kpis: ParsedWorkbookBundle['kpiRecords']) {
+    const deduped = dedupeByKey(kpis || [], (k) => k.kpiId);
+    const rows: SqlParam[][] = deduped.map((k) => [importId, k.kpiId, JSON.stringify(k)]);
+    await dbRunBatchInsert(
+      `INSERT INTO kpi_records (import_id, kpi_id, payload_json)`,
+      `(?, ?, ?)`,
+      rows,
+      `ON CONFLICT (import_id, kpi_id) DO UPDATE SET payload_json = excluded.payload_json`,
+      100
+    );
   }
 
-  function insertQualityIssuesBatch(importId: string, rows: ParsedWorkbookBundle['qualityIssues']) {
-    const insIssue = db.prepare(`
-      INSERT OR REPLACE INTO quality_issues (import_id, issue_id, payload_json) VALUES (?, ?, ?)
-    `);
-    for (const qi of rows || []) {
-      insIssue.run(importId, qi.issueId, JSON.stringify(qi));
-    }
+  async function insertQualityIssuesBatch(importId: string, issues: ParsedWorkbookBundle['qualityIssues']) {
+    const deduped = dedupeByKey(issues || [], (qi) => qi.issueId);
+    const rows: SqlParam[][] = deduped.map((qi) => [importId, qi.issueId, JSON.stringify(qi)]);
+    await dbRunBatchInsert(
+      `INSERT INTO quality_issues (import_id, issue_id, payload_json)`,
+      `(?, ?, ?)`,
+      rows,
+      `ON CONFLICT (import_id, issue_id) DO UPDATE SET payload_json = excluded.payload_json`,
+      100
+    );
   }
 
-  function loadSheetList(importId: string) {
-    const sheetRows = db.prepare(`SELECT * FROM workbook_sheets WHERE import_id = ?`).all(importId) as Record<string, unknown>[];
+  async function loadSheetList(importId: string) {
+    const sheetRows = await dbAll<Record<string, unknown>>(
+      `SELECT * FROM workbook_sheets WHERE import_id = ?`,
+      [importId]
+    );
     return sheetRows.map((s) => ({
       sheetId: String(s.sheet_id),
       importId: String(s.import_id),
@@ -536,8 +691,16 @@ export function createApiApp() {
     }));
   }
 
+  async function countTableRows(table: string, importId: string): Promise<number> {
+    const row = await dbGet<{ cnt: string | number }>(
+      `SELECT COUNT(*) AS cnt FROM ${table} WHERE import_id = ?`,
+      [importId]
+    );
+    return Number(row?.cnt) || 0;
+  }
+
   // Chunked import endpoints (safe for Vercel 4.5 MB serverless payload limit)
-  app.post('/api/imports/start', standardJson, requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/imports/start', standardJson, requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     if (!canImportData(req.user?.role)) {
       res.status(403).json({ error: 'Hanya Administrator atau Kepala Cabang yang dapat melakukan impor data awal Excel.' });
       return;
@@ -564,27 +727,27 @@ export function createApiApp() {
       const now = new Date().toISOString();
       const safeSheets = Array.isArray(sheets) ? sheets : [];
 
-      withTransaction(() => {
-        db.prepare(`
-          INSERT INTO workbook_imports (
+      await withTransaction(async () => {
+        await dbRun(
+          `INSERT INTO workbook_imports (
             import_id, period_label, file_name, file_size_bytes, file_hash,
             sheet_count, total_contracts, total_visits, total_quality_issues,
             status, imported_by, imported_by_name, imported_at, reference_date
-          ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, 'importing', ?, ?, ?, ?)
-        `).run(
-          importId,
-          String(periodLabel || 'Periode Aktif'),
-          cleanFileName,
-          Number(fileSizeBytes) || 0,
-          String(fileHash || ''),
-          safeSheets.length,
-          req.user!.uid,
-          req.user!.displayName,
-          now,
-          referenceDate || now.slice(0, 10)
+          ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, 'importing', ?, ?, ?, ?)`,
+          [
+            importId,
+            String(periodLabel || 'Periode Aktif'),
+            cleanFileName,
+            Number(fileSizeBytes) || 0,
+            String(fileHash || ''),
+            safeSheets.length,
+            req.user!.uid,
+            req.user!.displayName,
+            now,
+            referenceDate || now.slice(0, 10),
+          ]
         );
-
-        insertWorkbookSheets(importId, safeSheets);
+        await insertWorkbookSheets(importId, safeSheets);
       });
 
       res.status(201).json({ importId });
@@ -594,7 +757,7 @@ export function createApiApp() {
     }
   });
 
-  app.post('/api/imports/:importId/chunk', standardJson, requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/imports/:importId/chunk', standardJson, requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     if (!canImportData(req.user?.role)) {
       res.status(403).json({ error: 'Hanya Administrator atau Kepala Cabang yang dapat melakukan impor data awal Excel.' });
       return;
@@ -602,9 +765,10 @@ export function createApiApp() {
 
     try {
       const importId = String(req.params.importId || '');
-      const impRow = db.prepare(`SELECT status, period_label FROM workbook_imports WHERE import_id = ?`).get(importId) as
-        | { status: string; period_label: string }
-        | undefined;
+      const impRow = await dbGet<{ status: string; period_label: string }>(
+        `SELECT status, period_label FROM workbook_imports WHERE import_id = ?`,
+        [importId]
+      );
       if (!impRow) {
         res.status(404).json({ error: 'Sesi impor tidak ditemukan.' });
         return;
@@ -630,13 +794,13 @@ export function createApiApp() {
       }
 
       const now = new Date().toISOString();
-      withTransaction(() => {
+      await withTransaction(async () => {
         switch (kind) {
           case 'summaryRows':
-            insertSummaryRowsBatch(importId, items as ParsedWorkbookBundle['summaryRows']);
+            await insertSummaryRowsBatch(importId, items as ParsedWorkbookBundle['summaryRows']);
             break;
           case 'contracts':
-            insertContractsBatch(
+            await insertContractsBatch(
               importId,
               items as ParsedWorkbookBundle['contracts'],
               piiMap as ParsedWorkbookBundle['contractsPii'] | undefined,
@@ -647,20 +811,20 @@ export function createApiApp() {
             );
             break;
           case 'previousContracts':
-            insertPreviousContractsBatch(importId, items as ParsedWorkbookBundle['previousContracts']);
+            await insertPreviousContractsBatch(importId, items as ParsedWorkbookBundle['previousContracts']);
             break;
           case 'visits':
-            insertVisitsBatch(
+            await insertVisitsBatch(
               importId,
               items as ParsedWorkbookBundle['visits'],
               piiMap as ParsedWorkbookBundle['visitsPii'] | undefined
             );
             break;
           case 'kpiRecords':
-            insertKpiRecordsBatch(importId, items as ParsedWorkbookBundle['kpiRecords']);
+            await insertKpiRecordsBatch(importId, items as ParsedWorkbookBundle['kpiRecords']);
             break;
           case 'qualityIssues':
-            insertQualityIssuesBatch(importId, items as ParsedWorkbookBundle['qualityIssues']);
+            await insertQualityIssuesBatch(importId, items as ParsedWorkbookBundle['qualityIssues']);
             break;
         }
       });
@@ -672,7 +836,7 @@ export function createApiApp() {
     }
   });
 
-  app.post('/api/imports/:importId/finalize', standardJson, requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/imports/:importId/finalize', standardJson, requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     if (!canImportData(req.user?.role)) {
       res.status(403).json({ error: 'Hanya Administrator atau Kepala Cabang yang dapat melakukan impor data awal Excel.' });
       return;
@@ -680,9 +844,10 @@ export function createApiApp() {
 
     try {
       const importId = String(req.params.importId || '');
-      const impRow = db.prepare(`SELECT status, file_name FROM workbook_imports WHERE import_id = ?`).get(importId) as
-        | { status: string; file_name: string }
-        | undefined;
+      const impRow = await dbGet<{ status: string; file_name: string }>(
+        `SELECT status, file_name FROM workbook_imports WHERE import_id = ?`,
+        [importId]
+      );
       if (!impRow) {
         res.status(404).json({ error: 'Sesi impor tidak ditemukan.' });
         return;
@@ -692,25 +857,22 @@ export function createApiApp() {
         return;
       }
 
-      const result = withTransaction(() => {
-        const countOf = (table: string) => {
-          const row = db.prepare(`SELECT COUNT(*) AS cnt FROM ${table} WHERE import_id = ?`).get(importId) as { cnt: number };
-          return Number(row?.cnt) || 0;
-        };
-        const sheetCount = countOf('workbook_sheets');
-        const totalContracts = countOf('contracts');
-        const totalPrev = countOf('previous_contracts');
-        const totalVisits = countOf('visits');
-        const totalIssues = countOf('quality_issues');
+      const result = await withTransaction(async () => {
+        const sheetCount = await countTableRows('workbook_sheets', importId);
+        const totalContracts = await countTableRows('contracts', importId);
+        const totalPrev = await countTableRows('previous_contracts', importId);
+        const totalVisits = await countTableRows('visits', importId);
+        const totalIssues = await countTableRows('quality_issues', importId);
         const status = totalIssues > 0 ? 'completed_with_warnings' : 'completed';
 
-        db.prepare(`
-          UPDATE workbook_imports
-          SET sheet_count = ?, total_contracts = ?, total_visits = ?, total_quality_issues = ?, status = ?
-          WHERE import_id = ?
-        `).run(sheetCount, totalContracts, totalVisits, totalIssues, status, importId);
+        await dbRun(
+          `UPDATE workbook_imports
+           SET sheet_count = ?, total_contracts = ?, total_visits = ?, total_quality_issues = ?, status = ?
+           WHERE import_id = ?`,
+          [sheetCount, totalContracts, totalVisits, totalIssues, status, importId]
+        );
 
-        writeServerAuditLog({
+        await writeServerAuditLog({
           actorUid: req.user!.uid,
           actorName: req.user!.displayName,
           actorRole: req.user!.role,
@@ -720,7 +882,7 @@ export function createApiApp() {
           summary: `Impor data awal ${impRow.file_name} (${sheetCount} sheet, ${totalContracts} kontrak master ABR N, ${totalPrev} pembanding ABR N-1).`,
         });
 
-        const revision = bumpDataRevision();
+        const revision = await bumpDataRevision();
         return {
           revision,
           counts: {
@@ -740,7 +902,7 @@ export function createApiApp() {
     }
   });
 
-  app.post('/api/imports/commit', importJson, requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/imports/commit', importJson, requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     if (!canImportData(req.user?.role)) {
       res.status(403).json({ error: 'Hanya Administrator atau Kepala Cabang yang dapat melakukan impor data awal Excel.' });
       return;
@@ -753,38 +915,39 @@ export function createApiApp() {
         return;
       }
 
-      const importId = `imp_${Date.now()}_${String(bundle.fileHash || 'xlsx').slice(0, 6)}`;
+      const importId = `imp_${Date.now()}_${String(bundle.fileHash || 'xlsx').replace(/[^a-zA-Z0-9]/g, '').slice(0, 8) || 'xlsx'}`;
       const now = new Date().toISOString();
       const totalIssues = bundle.qualityIssues?.length || 0;
       const status = totalIssues > 0 ? 'completed_with_warnings' : 'completed';
 
-      withTransaction(() => {
-        db.prepare(`
-          INSERT INTO workbook_imports (
+      const revision = await withTransaction(async () => {
+        await dbRun(
+          `INSERT INTO workbook_imports (
             import_id, period_label, file_name, file_size_bytes, file_hash,
             sheet_count, total_contracts, total_visits, total_quality_issues,
             status, imported_by, imported_by_name, imported_at, reference_date
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
-          importId,
-          String(bundle.periodLabel || 'Periode Aktif'),
-          String(bundle.fileName),
-          Number(bundle.fileSizeBytes) || 0,
-          String(bundle.fileHash || ''),
-          bundle.sheets?.length || 0,
-          bundle.contracts.length,
-          bundle.visits?.length || 0,
-          totalIssues,
-          status,
-          req.user!.uid,
-          req.user!.displayName,
-          now,
-          bundle.referenceDate || now.slice(0, 10)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            importId,
+            String(bundle.periodLabel || 'Periode Aktif'),
+            String(bundle.fileName),
+            Number(bundle.fileSizeBytes) || 0,
+            String(bundle.fileHash || ''),
+            bundle.sheets?.length || 0,
+            bundle.contracts.length,
+            bundle.visits?.length || 0,
+            totalIssues,
+            status,
+            req.user!.uid,
+            req.user!.displayName,
+            now,
+            bundle.referenceDate || now.slice(0, 10),
+          ]
         );
 
-        insertWorkbookSheets(importId, bundle.sheets || []);
-        insertSummaryRowsBatch(importId, bundle.summaryRows || []);
-        insertContractsBatch(
+        await insertWorkbookSheets(importId, bundle.sheets || []);
+        await insertSummaryRowsBatch(importId, bundle.summaryRows || []);
+        await insertContractsBatch(
           importId,
           bundle.contracts,
           bundle.contractsPii,
@@ -793,12 +956,12 @@ export function createApiApp() {
           req.user!.displayName,
           now
         );
-        insertPreviousContractsBatch(importId, bundle.previousContracts || []);
-        insertVisitsBatch(importId, bundle.visits || [], bundle.visitsPii);
-        insertKpiRecordsBatch(importId, bundle.kpiRecords || []);
-        insertQualityIssuesBatch(importId, bundle.qualityIssues || []);
+        await insertPreviousContractsBatch(importId, bundle.previousContracts || []);
+        await insertVisitsBatch(importId, bundle.visits || [], bundle.visitsPii);
+        await insertKpiRecordsBatch(importId, bundle.kpiRecords || []);
+        await insertQualityIssuesBatch(importId, bundle.qualityIssues || []);
 
-        writeServerAuditLog({
+        await writeServerAuditLog({
           actorUid: req.user!.uid,
           actorName: req.user!.displayName,
           actorRole: req.user!.role,
@@ -808,10 +971,10 @@ export function createApiApp() {
           summary: `Impor data awal ${bundle.fileName} (${bundle.sheets?.length || 0} sheet, ${bundle.contracts.length} kontrak master ABR N, ${bundle.previousContracts?.length || 0} pembanding ABR N-1).`,
         });
 
-        bumpDataRevision();
+        return bumpDataRevision();
       });
 
-      res.status(201).json({ importId, revision: getDataRevision() });
+      res.status(201).json({ importId, revision });
     } catch (err) {
       console.error('Import error:', err);
       res.status(500).json({ error: 'Gagal menyimpan data impor awal ke database server.' });
@@ -819,7 +982,7 @@ export function createApiApp() {
   });
 
   // Byte-budgeted paginated dataset reader (safe for Vercel 4.5 MB serverless response limit)
-  app.get('/api/imports/:importId/dataset/part', standardJson, requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  app.get('/api/imports/:importId/dataset/part', standardJson, requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     try {
       const importId = String(req.params.importId || '');
       const kind = String(req.query.kind || 'meta');
@@ -828,28 +991,27 @@ export function createApiApp() {
       const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
       const limit = Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.min(Math.floor(rawLimit), 1000) : 400;
 
-      const impRow = db.prepare(`SELECT * FROM workbook_imports WHERE import_id = ?`).get(importId) as Record<string, unknown> | undefined;
+      const impRow = await dbGet<Record<string, unknown>>(
+        `SELECT * FROM workbook_imports WHERE import_id = ?`,
+        [importId]
+      );
       if (!impRow) {
         res.status(404).json({ error: 'Arsip periode tidak ditemukan.' });
         return;
       }
 
       if (kind === 'meta') {
-        const countOf = (table: string) => {
-          const row = db.prepare(`SELECT COUNT(*) AS cnt FROM ${table} WHERE import_id = ?`).get(importId) as { cnt: number };
-          return Number(row?.cnt) || 0;
-        };
         res.json({
           importMeta: rowToImport(impRow),
-          revision: getDataRevision(),
-          sheets: loadSheetList(importId),
+          revision: await getDataRevision(),
+          sheets: await loadSheetList(importId),
           counts: {
-            summaryRows: countOf('summary_rows'),
-            contracts: countOf('contracts'),
-            previousContracts: countOf('previous_contracts'),
-            visits: countOf('visits'),
-            kpiRecords: countOf('kpi_records'),
-            qualityIssues: countOf('quality_issues'),
+            summaryRows: await countTableRows('summary_rows', importId),
+            contracts: await countTableRows('contracts', importId),
+            previousContracts: await countTableRows('previous_contracts', importId),
+            visits: await countTableRows('visits', importId),
+            kpiRecords: await countTableRows('kpi_records', importId),
+            qualityIssues: await countTableRows('quality_issues', importId),
           },
         });
         return;
@@ -899,8 +1061,11 @@ export function createApiApp() {
 
       switch (kind) {
         case 'summaryRows': {
-          const total = Number((db.prepare(`SELECT COUNT(*) AS cnt FROM summary_rows WHERE import_id = ?`).get(importId) as { cnt: number }).cnt) || 0;
-          const rows = db.prepare(`SELECT * FROM summary_rows WHERE import_id = ? ORDER BY row_id ASC LIMIT ? OFFSET ?`).all(importId, limit, offset) as Record<string, unknown>[];
+          const total = await countTableRows('summary_rows', importId);
+          const rows = await dbAll<Record<string, unknown>>(
+            `SELECT * FROM summary_rows WHERE import_id = ? ORDER BY row_id ASC LIMIT ? OFFSET ?`,
+            [importId, limit, offset]
+          );
           const items = rows.map((sr) => ({
             rowId: String(sr.row_id),
             importId: String(sr.import_id),
@@ -914,8 +1079,11 @@ export function createApiApp() {
           return;
         }
         case 'contracts': {
-          const total = Number((db.prepare(`SELECT COUNT(*) AS cnt FROM contracts WHERE import_id = ?`).get(importId) as { cnt: number }).cnt) || 0;
-          const rows = db.prepare(`SELECT * FROM contracts WHERE import_id = ? ORDER BY contract_no ASC LIMIT ? OFFSET ?`).all(importId, limit, offset) as Record<string, unknown>[];
+          const total = await countTableRows('contracts', importId);
+          const rows = await dbAll<Record<string, unknown>>(
+            `SELECT * FROM contracts WHERE import_id = ? ORDER BY contract_no ASC LIMIT ? OFFSET ?`,
+            [importId, limit, offset]
+          );
           const piiByContract = new Map<string, ReturnType<typeof rowToContractPii>>();
           if (allowPii) {
             for (const r of rows) {
@@ -924,29 +1092,36 @@ export function createApiApp() {
             }
           }
           const items = rows.map(rowToContractOperational);
-          const out = trimToByteBudget(
-            items,
-            total,
-            allowPii
-              ? (op) => {
-                  const p = piiByContract.get(op.contractKey);
-                  return p ? { key: p.contractKey, value: p } : null;
-                }
-              : undefined
+          res.json(
+            trimToByteBudget(
+              items,
+              total,
+              allowPii
+                ? (op) => {
+                    const p = piiByContract.get(op.contractKey);
+                    return p ? { key: p.contractKey, value: p } : null;
+                  }
+                : undefined
+            )
           );
-          res.json(out);
           return;
         }
         case 'previousContracts': {
-          const total = Number((db.prepare(`SELECT COUNT(*) AS cnt FROM previous_contracts WHERE import_id = ?`).get(importId) as { cnt: number }).cnt) || 0;
-          const rows = db.prepare(`SELECT payload_json FROM previous_contracts WHERE import_id = ? ORDER BY contract_key ASC LIMIT ? OFFSET ?`).all(importId, limit, offset) as { payload_json: string }[];
+          const total = await countTableRows('previous_contracts', importId);
+          const rows = await dbAll<{ payload_json: string }>(
+            `SELECT payload_json FROM previous_contracts WHERE import_id = ? ORDER BY contract_key ASC LIMIT ? OFFSET ?`,
+            [importId, limit, offset]
+          );
           const items = rows.map((p) => JSON.parse(p.payload_json));
           res.json(trimToByteBudget(items, total));
           return;
         }
         case 'visits': {
-          const total = Number((db.prepare(`SELECT COUNT(*) AS cnt FROM visits WHERE import_id = ?`).get(importId) as { cnt: number }).cnt) || 0;
-          const rows = db.prepare(`SELECT * FROM visits WHERE import_id = ? ORDER BY source_row ASC, visit_id ASC LIMIT ? OFFSET ?`).all(importId, limit, offset) as Record<string, unknown>[];
+          const total = await countTableRows('visits', importId);
+          const rows = await dbAll<Record<string, unknown>>(
+            `SELECT * FROM visits WHERE import_id = ? ORDER BY source_row ASC, visit_id ASC LIMIT ? OFFSET ?`,
+            [importId, limit, offset]
+          );
           const piiByVisit = new Map<string, ReturnType<typeof parseVisitPii>>();
           if (allowPii) {
             for (const vr of rows) {
@@ -970,15 +1145,21 @@ export function createApiApp() {
           return;
         }
         case 'kpiRecords': {
-          const total = Number((db.prepare(`SELECT COUNT(*) AS cnt FROM kpi_records WHERE import_id = ?`).get(importId) as { cnt: number }).cnt) || 0;
-          const rows = db.prepare(`SELECT payload_json FROM kpi_records WHERE import_id = ? ORDER BY kpi_id ASC LIMIT ? OFFSET ?`).all(importId, limit, offset) as { payload_json: string }[];
+          const total = await countTableRows('kpi_records', importId);
+          const rows = await dbAll<{ payload_json: string }>(
+            `SELECT payload_json FROM kpi_records WHERE import_id = ? ORDER BY kpi_id ASC LIMIT ? OFFSET ?`,
+            [importId, limit, offset]
+          );
           const items = rows.map((k) => JSON.parse(k.payload_json));
           res.json(trimToByteBudget(items, total));
           return;
         }
         case 'qualityIssues': {
-          const total = Number((db.prepare(`SELECT COUNT(*) AS cnt FROM quality_issues WHERE import_id = ?`).get(importId) as { cnt: number }).cnt) || 0;
-          const rows = db.prepare(`SELECT payload_json FROM quality_issues WHERE import_id = ? ORDER BY issue_id ASC LIMIT ? OFFSET ?`).all(importId, limit, offset) as { payload_json: string }[];
+          const total = await countTableRows('quality_issues', importId);
+          const rows = await dbAll<{ payload_json: string }>(
+            `SELECT payload_json FROM quality_issues WHERE import_id = ? ORDER BY issue_id ASC LIMIT ? OFFSET ?`,
+            [importId, limit, offset]
+          );
           const items = rows.map((q) => JSON.parse(q.payload_json));
           res.json(trimToByteBudget(items, total));
           return;
@@ -990,19 +1171,25 @@ export function createApiApp() {
     }
   });
 
-  app.get('/api/imports/:importId/dataset', standardJson, requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  app.get('/api/imports/:importId/dataset', standardJson, requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     try {
       const importId = String(req.params.importId || '');
-      const impRow = db.prepare(`SELECT * FROM workbook_imports WHERE import_id = ?`).get(importId) as Record<string, unknown> | undefined;
+      const impRow = await dbGet<Record<string, unknown>>(
+        `SELECT * FROM workbook_imports WHERE import_id = ?`,
+        [importId]
+      );
       if (!impRow) {
         res.status(404).json({ error: 'Arsip periode tidak ditemukan.' });
         return;
       }
 
       const allowPii = canAccessPii(req.user?.role);
-      const sheets = loadSheetList(importId);
+      const sheets = await loadSheetList(importId);
 
-      const sumRows = db.prepare(`SELECT * FROM summary_rows WHERE import_id = ?`).all(importId) as Record<string, unknown>[];
+      const sumRows = await dbAll<Record<string, unknown>>(
+        `SELECT * FROM summary_rows WHERE import_id = ?`,
+        [importId]
+      );
       const summaryRows = sumRows.map((sr) => ({
         rowId: String(sr.row_id),
         importId: String(sr.import_id),
@@ -1013,7 +1200,10 @@ export function createApiApp() {
         hasError: Boolean(sr.has_error),
       }));
 
-      const contractRows = db.prepare(`SELECT * FROM contracts WHERE import_id = ? ORDER BY contract_no ASC`).all(importId) as Record<string, unknown>[];
+      const contractRows = await dbAll<Record<string, unknown>>(
+        `SELECT * FROM contracts WHERE import_id = ? ORDER BY contract_no ASC`,
+        [importId]
+      );
       const contracts = contractRows.map(rowToContractOperational);
       const contractsPii: Record<string, ReturnType<typeof rowToContractPii>> = {};
       if (allowPii) {
@@ -1023,10 +1213,16 @@ export function createApiApp() {
         }
       }
 
-      const prevRows = db.prepare(`SELECT payload_json FROM previous_contracts WHERE import_id = ?`).all(importId) as { payload_json: string }[];
+      const prevRows = await dbAll<{ payload_json: string }>(
+        `SELECT payload_json FROM previous_contracts WHERE import_id = ?`,
+        [importId]
+      );
       const previousContracts = prevRows.map((p) => JSON.parse(p.payload_json));
 
-      const visitRows = db.prepare(`SELECT * FROM visits WHERE import_id = ? ORDER BY source_row ASC`).all(importId) as Record<string, unknown>[];
+      const visitRows = await dbAll<Record<string, unknown>>(
+        `SELECT * FROM visits WHERE import_id = ? ORDER BY source_row ASC`,
+        [importId]
+      );
       const visits = visitRows.map(rowToVisit);
       const visitsPii: Record<string, ReturnType<typeof parseVisitPii>> = {};
       if (allowPii) {
@@ -1036,15 +1232,21 @@ export function createApiApp() {
         }
       }
 
-      const kpiRows = db.prepare(`SELECT payload_json FROM kpi_records WHERE import_id = ?`).all(importId) as { payload_json: string }[];
+      const kpiRows = await dbAll<{ payload_json: string }>(
+        `SELECT payload_json FROM kpi_records WHERE import_id = ?`,
+        [importId]
+      );
       const kpiRecords = kpiRows.map((k) => JSON.parse(k.payload_json));
 
-      const issueRows = db.prepare(`SELECT payload_json FROM quality_issues WHERE import_id = ?`).all(importId) as { payload_json: string }[];
+      const issueRows = await dbAll<{ payload_json: string }>(
+        `SELECT payload_json FROM quality_issues WHERE import_id = ?`,
+        [importId]
+      );
       const qualityIssues = issueRows.map((q) => JSON.parse(q.payload_json));
 
       res.json({
         importMeta: rowToImport(impRow),
-        revision: getDataRevision(),
+        revision: await getDataRevision(),
         sheets,
         summaryRows,
         contracts,
@@ -1060,46 +1262,58 @@ export function createApiApp() {
     }
   });
 
-  app.delete('/api/imports/:importId', standardJson, requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  app.delete('/api/imports/:importId', standardJson, requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     if (!canImportData(req.user?.role)) {
       res.status(403).json({ error: 'Hanya Administrator atau Kepala Cabang yang dapat menghapus arsip impor.' });
       return;
     }
-    const importId = String(req.params.importId || '');
-    const existing = db.prepare(`SELECT file_name FROM workbook_imports WHERE import_id = ?`).get(importId) as { file_name: string } | undefined;
-    if (!existing) {
-      res.status(404).json({ error: 'Arsip tidak ditemukan.' });
-      return;
-    }
+    try {
+      const importId = String(req.params.importId || '');
+      const existing = await dbGet<{ file_name: string }>(
+        `SELECT file_name FROM workbook_imports WHERE import_id = ?`,
+        [importId]
+      );
+      if (!existing) {
+        res.status(404).json({ error: 'Arsip tidak ditemukan.' });
+        return;
+      }
 
-    withTransaction(() => {
-      db.prepare(`DELETE FROM workbook_imports WHERE import_id = ?`).run(importId);
-      writeServerAuditLog({
-        actorUid: req.user!.uid,
-        actorName: req.user!.displayName,
-        actorRole: req.user!.role,
-        action: 'DELETE_IMPORT',
-        resourceType: 'workbook_import',
-        resourceId: importId,
-        summary: `Menghapus arsip periode ${existing.file_name}.`,
+      const revision = await withTransaction(async () => {
+        await dbRun(`DELETE FROM workbook_imports WHERE import_id = ?`, [importId]);
+        await writeServerAuditLog({
+          actorUid: req.user!.uid,
+          actorName: req.user!.displayName,
+          actorRole: req.user!.role,
+          action: 'DELETE_IMPORT',
+          resourceType: 'workbook_import',
+          resourceId: importId,
+          summary: `Menghapus arsip periode ${existing.file_name}.`,
+        });
+        return bumpDataRevision();
       });
-      bumpDataRevision();
-    });
-    res.json({ ok: true, revision: getDataRevision() });
+      res.json({ ok: true, revision });
+    } catch {
+      res.status(500).json({ error: 'Gagal menghapus arsip impor.' });
+    }
   });
 
   // --- LIVE CONTRACT OPEN / EDIT ---
-  app.post('/api/imports/:importId/contracts/:contractNo/open', standardJson, requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const importId = String(req.params.importId || '');
-    const contractNo = decodeURIComponent(String(req.params.contractNo || '')).toUpperCase();
-    const now = new Date().toISOString();
-    db.prepare(`
-      UPDATE contracts SET last_opened_at = ? WHERE import_id = ? AND contract_no = ?
-    `).run(now, importId, contractNo);
-    res.json({ ok: true, lastOpenedAt: now });
+  app.post('/api/imports/:importId/contracts/:contractNo/open', standardJson, requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const importId = String(req.params.importId || '');
+      const contractNo = decodeURIComponent(String(req.params.contractNo || '')).toUpperCase();
+      const now = new Date().toISOString();
+      await dbRun(
+        `UPDATE contracts SET last_opened_at = ? WHERE import_id = ? AND contract_no = ?`,
+        [now, importId, contractNo]
+      );
+      res.json({ ok: true, lastOpenedAt: now });
+    } catch {
+      res.status(500).json({ error: 'Gagal mencatat pembukaan kontrak.' });
+    }
   });
 
-  app.patch('/api/imports/:importId/contracts/:contractNo', standardJson, requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  app.patch('/api/imports/:importId/contracts/:contractNo', standardJson, requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     if (!canEditOperational(req.user?.role)) {
       res.status(403).json({ error: 'Peran Peninjau Terbatas tidak memiliki izin untuk mengubah data ABR N.' });
       return;
@@ -1135,10 +1349,11 @@ export function createApiApp() {
       const changeSource: ChangeSource =
         body.source === 'offline_sync' ? 'offline_sync' : 'web_update';
 
-      const txResult = withTransaction(() => {
-        const currentRow = db.prepare(`
-          SELECT * FROM contracts WHERE import_id = ? AND contract_no = ?
-        `).get(importId, contractNo) as Record<string, unknown> | undefined;
+      const txResult = await withTransaction(async () => {
+        const currentRow = await dbGet<Record<string, unknown>>(
+          `SELECT * FROM contracts WHERE import_id = ? AND contract_no = ?`,
+          [importId, contractNo]
+        );
 
         if (!currentRow) {
           return { kind: 'not_found' as const };
@@ -1169,12 +1384,12 @@ export function createApiApp() {
             kind: 'noop' as const,
             contract: rowToContractOperational(currentRow),
             pii: allowPii ? rowToContractPii(currentRow) : null,
-            revision: getDataRevision(),
+            revision: await getDataRevision(),
           };
         }
 
         const setClauses: string[] = [];
-        const params: (string | number | null)[] = [];
+        const params: SqlParam[] = [];
 
         for (const diff of diffs) {
           const col = FIELD_TO_COLUMN[diff.fieldName];
@@ -1207,36 +1422,35 @@ export function createApiApp() {
         params.push(nextVersion, req.user!.uid, req.user!.displayName, now);
 
         params.push(importId, contractNo);
-        db.prepare(`
-          UPDATE contracts SET ${setClauses.join(', ')}
-          WHERE import_id = ? AND contract_no = ?
-        `).run(...params);
-
-        const insHistory = db.prepare(`
-          INSERT INTO contract_change_history (
-            import_id, contract_no, changed_by_uid, changed_by_name, changed_by_role,
-            field_name, field_label, before_value, after_value, change_source, change_note, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `);
+        await dbRun(
+          `UPDATE contracts SET ${setClauses.join(', ')} WHERE import_id = ? AND contract_no = ?`,
+          params
+        );
 
         for (const diff of diffs) {
-          insHistory.run(
-            importId,
-            contractNo,
-            req.user!.uid,
-            req.user!.displayName,
-            req.user!.role,
-            diff.fieldName,
-            FIELD_LABELS[diff.fieldName] || diff.fieldName,
-            diff.beforeValue,
-            diff.afterValue,
-            changeSource,
-            cleanNote || null,
-            now
+          await dbRun(
+            `INSERT INTO contract_change_history (
+              import_id, contract_no, changed_by_uid, changed_by_name, changed_by_role,
+              field_name, field_label, before_value, after_value, change_source, change_note, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              importId,
+              contractNo,
+              req.user!.uid,
+              req.user!.displayName,
+              req.user!.role,
+              diff.fieldName,
+              FIELD_LABELS[diff.fieldName] || diff.fieldName,
+              diff.beforeValue,
+              diff.afterValue,
+              changeSource,
+              cleanNote || null,
+              now,
+            ]
           );
         }
 
-        writeServerAuditLog({
+        await writeServerAuditLog({
           actorUid: req.user!.uid,
           actorName: req.user!.displayName,
           actorRole: req.user!.role,
@@ -1246,16 +1460,17 @@ export function createApiApp() {
           summary: `Memperbarui ${diffs.length} kolom pada kontrak ${contractNo} (${diffs.map((d) => FIELD_LABELS[d.fieldName] || d.fieldName).join(', ')}).`,
         });
 
-        const revision = bumpDataRevision();
-        const updatedRow = db.prepare(`
-          SELECT * FROM contracts WHERE import_id = ? AND contract_no = ?
-        `).get(importId, contractNo) as Record<string, unknown>;
+        const revision = await bumpDataRevision();
+        const updatedRow = await dbGet<Record<string, unknown>>(
+          `SELECT * FROM contracts WHERE import_id = ? AND contract_no = ?`,
+          [importId, contractNo]
+        );
 
         return {
           kind: 'updated' as const,
           changedCount: diffs.length,
-          contract: rowToContractOperational(updatedRow),
-          pii: allowPii ? rowToContractPii(updatedRow) : null,
+          contract: rowToContractOperational(updatedRow!),
+          pii: allowPii ? rowToContractPii(updatedRow!) : null,
           revision,
         };
       });
@@ -1280,7 +1495,7 @@ export function createApiApp() {
   });
 
   // --- IMMUTABLE CHANGE HISTORY & ROLLBACK ---
-  app.get('/api/imports/:importId/history', standardJson, requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  app.get('/api/imports/:importId/history', standardJson, requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     try {
       const importId = String(req.params.importId || '');
       const contractNo = String(req.query.contractNo || '').trim().toUpperCase();
@@ -1289,32 +1504,35 @@ export function createApiApp() {
 
       let rows: Record<string, unknown>[];
       if (contractNo) {
-        rows = db.prepare(`
-          SELECT * FROM contract_change_history
-          WHERE import_id = ? AND contract_no = ?
-          ORDER BY created_at DESC, id DESC
-          LIMIT ?
-        `).all(importId, contractNo, limit) as Record<string, unknown>[];
+        rows = await dbAll<Record<string, unknown>>(
+          `SELECT * FROM contract_change_history
+           WHERE import_id = ? AND contract_no = ?
+           ORDER BY created_at DESC, id DESC
+           LIMIT ?`,
+          [importId, contractNo, limit]
+        );
       } else if (search) {
         const pattern = `%${search}%`;
-        rows = db.prepare(`
-          SELECT * FROM contract_change_history
-          WHERE import_id = ? AND (
-            UPPER(contract_no) LIKE ? OR
-            UPPER(changed_by_name) LIKE ? OR
-            UPPER(field_label) LIKE ? OR
-            UPPER(COALESCE(change_note, '')) LIKE ?
-          )
-          ORDER BY created_at DESC, id DESC
-          LIMIT ?
-        `).all(importId, pattern, pattern, pattern, pattern, limit) as Record<string, unknown>[];
+        rows = await dbAll<Record<string, unknown>>(
+          `SELECT * FROM contract_change_history
+           WHERE import_id = ? AND (
+             UPPER(contract_no) LIKE ? OR
+             UPPER(changed_by_name) LIKE ? OR
+             UPPER(field_label) LIKE ? OR
+             UPPER(COALESCE(change_note, '')) LIKE ?
+           )
+           ORDER BY created_at DESC, id DESC
+           LIMIT ?`,
+          [importId, pattern, pattern, pattern, pattern, limit]
+        );
       } else {
-        rows = db.prepare(`
-          SELECT * FROM contract_change_history
-          WHERE import_id = ?
-          ORDER BY created_at DESC, id DESC
-          LIMIT ?
-        `).all(importId, limit) as Record<string, unknown>[];
+        rows = await dbAll<Record<string, unknown>>(
+          `SELECT * FROM contract_change_history
+           WHERE import_id = ?
+           ORDER BY created_at DESC, id DESC
+           LIMIT ?`,
+          [importId, limit]
+        );
       }
 
       const allowPii = canAccessPii(req.user?.role);
@@ -1336,7 +1554,7 @@ export function createApiApp() {
     }
   });
 
-  app.post('/api/history/:id/revert', standardJson, requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/history/:id/revert', standardJson, requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     if (!canRevertHistory(req.user?.role)) {
       res.status(403).json({ error: 'Hanya Administrator, Kepala Cabang, atau Kepala Unit yang dapat mengembalikan perubahan.' });
       return;
@@ -1349,10 +1567,11 @@ export function createApiApp() {
         return;
       }
 
-      const result = withTransaction(() => {
-        const histRow = db.prepare(`
-          SELECT * FROM contract_change_history WHERE id = ?
-        `).get(historyId) as Record<string, unknown> | undefined;
+      const result = await withTransaction(async () => {
+        const histRow = await dbGet<Record<string, unknown>>(
+          `SELECT * FROM contract_change_history WHERE id = ?`,
+          [historyId]
+        );
 
         if (!histRow) {
           return { kind: 'not_found' as const };
@@ -1366,9 +1585,10 @@ export function createApiApp() {
           return { kind: 'invalid_field' as const };
         }
 
-        const currentRow = db.prepare(`
-          SELECT * FROM contracts WHERE import_id = ? AND contract_no = ?
-        `).get(importId, contractNo) as Record<string, unknown> | undefined;
+        const currentRow = await dbGet<Record<string, unknown>>(
+          `SELECT * FROM contracts WHERE import_id = ? AND contract_no = ?`,
+          [importId, contractNo]
+        );
 
         if (!currentRow) {
           return { kind: 'contract_missing' as const };
@@ -1398,39 +1618,43 @@ export function createApiApp() {
         const now = new Date().toISOString();
         const nextVersion = (Number(currentRow.version) || 1) + 1;
 
-        db.prepare(`
-          UPDATE contracts
-          SET ${col} = ?, version = ?, updated_by_uid = ?, updated_by_name = ?, updated_at = ?
-          WHERE import_id = ? AND contract_no = ?
-        `).run(restoredDbVal, nextVersion, req.user!.uid, req.user!.displayName, now, importId, contractNo);
+        await dbRun(
+          `UPDATE contracts
+           SET ${col} = ?, version = ?, updated_by_uid = ?, updated_by_name = ?, updated_at = ?
+           WHERE import_id = ? AND contract_no = ?`,
+          [restoredDbVal, nextVersion, req.user!.uid, req.user!.displayName, now, importId, contractNo]
+        );
 
         if (fieldName === 'customerName' && typeof restoredDbVal === 'string' && restoredDbVal.trim()) {
-          db.prepare(`UPDATE contracts SET customer_initials = ? WHERE import_id = ? AND contract_no = ?`)
-            .run(maskCustomerName(restoredDbVal), importId, contractNo);
+          await dbRun(
+            `UPDATE contracts SET customer_initials = ? WHERE import_id = ? AND contract_no = ?`,
+            [maskCustomerName(restoredDbVal), importId, contractNo]
+          );
         }
 
-        db.prepare(`
-          INSERT INTO contract_change_history (
+        await dbRun(
+          `INSERT INTO contract_change_history (
             import_id, contract_no, changed_by_uid, changed_by_name, changed_by_role,
             field_name, field_label, before_value, after_value, change_source,
             change_note, reverted_from_id, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'rollback', ?, ?, ?)
-        `).run(
-          importId,
-          contractNo,
-          req.user!.uid,
-          req.user!.displayName,
-          req.user!.role,
-          fieldName,
-          FIELD_LABELS[fieldName] || fieldName,
-          currentValStr,
-          targetBeforeStr,
-          `Pengembalian nilai dari riwayat #${historyId}`,
-          historyId,
-          now
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'rollback', ?, ?, ?)`,
+          [
+            importId,
+            contractNo,
+            req.user!.uid,
+            req.user!.displayName,
+            req.user!.role,
+            fieldName,
+            FIELD_LABELS[fieldName] || fieldName,
+            currentValStr,
+            targetBeforeStr,
+            `Pengembalian nilai dari riwayat #${historyId}`,
+            historyId,
+            now,
+          ]
         );
 
-        writeServerAuditLog({
+        await writeServerAuditLog({
           actorUid: req.user!.uid,
           actorName: req.user!.displayName,
           actorRole: req.user!.role,
@@ -1440,11 +1664,14 @@ export function createApiApp() {
           summary: `Mengembalikan kolom ${FIELD_LABELS[fieldName] || fieldName} pada ${contractNo} dari riwayat #${historyId}.`,
         });
 
-        const revision = bumpDataRevision();
-        const updatedRow = db.prepare(`SELECT * FROM contracts WHERE import_id = ? AND contract_no = ?`).get(importId, contractNo) as Record<string, unknown>;
+        const revision = await bumpDataRevision();
+        const updatedRow = await dbGet<Record<string, unknown>>(
+          `SELECT * FROM contracts WHERE import_id = ? AND contract_no = ?`,
+          [importId, contractNo]
+        );
         return {
           kind: 'reverted' as const,
-          contract: rowToContractOperational(updatedRow),
+          contract: rowToContractOperational(updatedRow!),
           revision,
         };
       });
@@ -1469,55 +1696,64 @@ export function createApiApp() {
   });
 
   // --- AUDIT LOGS ---
-  app.get('/api/audit-logs', standardJson, requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  app.get('/api/audit-logs', standardJson, requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     if (!canViewAuditLogs(req.user?.role)) {
       res.status(403).json({ error: 'Peran akun Anda tidak dapat melihat audit log sistem.' });
       return;
     }
-    const rows = db.prepare(`SELECT * FROM audit_logs ORDER BY timestamp DESC LIMIT 250`).all() as Record<string, unknown>[];
-    res.json({
-      logs: rows.map((r) => ({
-        logId: String(r.log_id),
-        actorUid: String(r.actor_uid),
-        actorName: String(r.actor_name),
-        actorRole: String(r.actor_role),
-        action: String(r.action),
-        resourceType: r.resource_type ? String(r.resource_type) : undefined,
-        resourceId: r.resource_id ? String(r.resource_id) : undefined,
-        summary: String(r.summary),
-        timestamp: String(r.timestamp),
-      })),
-    });
+    try {
+      const rows = await dbAll<Record<string, unknown>>(
+        `SELECT * FROM audit_logs ORDER BY timestamp DESC LIMIT 250`
+      );
+      res.json({
+        logs: rows.map((r) => ({
+          logId: String(r.log_id),
+          actorUid: String(r.actor_uid),
+          actorName: String(r.actor_name),
+          actorRole: String(r.actor_role),
+          action: String(r.action),
+          resourceType: r.resource_type ? String(r.resource_type) : undefined,
+          resourceId: r.resource_id ? String(r.resource_id) : undefined,
+          summary: String(r.summary),
+          timestamp: String(r.timestamp),
+        })),
+      });
+    } catch {
+      res.status(500).json({ error: 'Gagal memuat audit log sistem.' });
+    }
   });
 
-  app.post('/api/audit-logs', standardJson, requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const { action, resourceType, resourceId, summary } = (req.body || {}) as {
-      action?: string;
-      resourceType?: string;
-      resourceId?: string;
-      summary?: string;
-    };
-    if (!action || !summary) {
-      res.status(400).json({ error: 'Data log tidak lengkap.' });
-      return;
+  app.post('/api/audit-logs', standardJson, requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const { action, resourceType, resourceId, summary } = (req.body || {}) as {
+        action?: string;
+        resourceType?: string;
+        resourceId?: string;
+        summary?: string;
+      };
+      if (!action || !summary) {
+        res.status(400).json({ error: 'Data log tidak lengkap.' });
+        return;
+      }
+      await writeServerAuditLog({
+        actorUid: req.user!.uid,
+        actorName: req.user!.displayName,
+        actorRole: req.user!.role,
+        action: String(action).slice(0, 60),
+        resourceType: resourceType ? String(resourceType).slice(0, 60) : undefined,
+        resourceId: resourceId ? String(resourceId).slice(0, 80) : undefined,
+        summary: String(summary).slice(0, 400),
+      });
+      res.status(201).json({ ok: true });
+    } catch {
+      res.status(500).json({ error: 'Gagal menulis audit log.' });
     }
-    writeServerAuditLog({
-      actorUid: req.user!.uid,
-      actorName: req.user!.displayName,
-      actorRole: req.user!.role,
-      action: String(action).slice(0, 60),
-      resourceType: resourceType ? String(resourceType).slice(0, 60) : undefined,
-      resourceId: resourceId ? String(resourceId).slice(0, 80) : undefined,
-      summary: String(summary).slice(0, 400),
-    });
-    res.status(201).json({ ok: true });
   });
 
   // Unknown API route returns JSON 404
   app.use('/api', (_req: Request, res: Response) => {
     res.status(404).json({ error: 'Endpoint API tidak ditemukan.' });
   });
-
 
   return app;
 }

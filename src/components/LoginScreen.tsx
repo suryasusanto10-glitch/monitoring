@@ -8,8 +8,10 @@ import type { UserProfile } from '../types/collection';
 
 export function LoginScreen({
   onAuthenticated,
+  notice,
 }: {
   onAuthenticated: (token: string, user: UserProfile) => Promise<void>;
+  notice?: string | null;
 }) {
   const { viewMode } = useApp();
   const isDesktop = viewMode === 'desktop';
@@ -113,9 +115,9 @@ export function LoginScreen({
                 : 'Silakan masukkan username dan kata sandi Anda untuk mengakses dasbor penagihan.'}
             </p>
 
-            {error && (
+            {(error || notice) && (
               <div className="mt-5 px-3.5 py-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700 leading-relaxed">
-                {error}
+                {error || notice}
               </div>
             )}
 

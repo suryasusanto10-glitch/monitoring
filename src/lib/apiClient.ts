@@ -44,13 +44,14 @@ async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
   if (!headers.has('Content-Type') && options.body) {
     headers.set('Content-Type', 'application/json');
   }
+  headers.set('X-Requested-With', 'XMLHttpRequest');
   if (memoryToken) {
     headers.set('Authorization', `Bearer ${memoryToken}`);
   }
 
   let res: Response;
   try {
-    res = await fetch(url, { ...options, headers });
+    res = await fetch(url, { ...options, headers, credentials: 'same-origin' });
   } catch {
     throw new ApiError('Koneksi ke server terputus. Periksa jaringan internet Anda.', 0);
   }

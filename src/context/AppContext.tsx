@@ -19,6 +19,7 @@ import {
   apiGetRevision,
   apiLogout,
   apiMarkContractOpened,
+  apiMe,
   apiStartImport,
   apiUpdateContract,
   apiUploadImportChunk,
@@ -77,6 +78,7 @@ interface AppContextValue {
   ready: boolean;
   isOnline: boolean;
   profile: UserProfile | null;
+  authNotice: string | null;
   completeAuth: (token: string, user: UserProfile) => Promise<void>;
   signOut: () => Promise<void>;
 
@@ -152,6 +154,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const isOnline = useOnlineStatus();
   const [ready, setReady] = useState(false);
   const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
 
   const [activeSection, setActiveSection] = useState<NavSectionId>('update_abrn');
   const [viewMode, setViewModeState] = useState<'mobile' | 'desktop'>(() => {
@@ -218,6 +221,21 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setQualityIssues([]);
   }, []);
 
+  const handleSessionExpired = useCallback(
+    (message?: string) => {
+      setAuthToken(null);
+      setProfile(null);
+      setImports([]);
+      setActiveImportId('');
+      setEditingContractNo(null);
+      setSelectedContractNo(null);
+      setDataError(null);
+      clearDataset();
+      setAuthNotice(message || 'Sesi berakhir atau tidak ditemukan. Silakan masuk kembali.');
+    },
+    [clearDataset]
+  );
+
   const loadDatasetById = useCallback(
     async (importId: string, silent = false) => {
       if (!importId) {
@@ -252,21 +270,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
           return { items: allItems, pii: allPii };
         };
 
-        const [
-          summaryPart,
-          contractsPart,
-          prevPart,
-          visitsPart,
-          kpiPart,
-          issuesPart,
-        ] = await Promise.all([
-          fetchAllPart<SheetSummaryRow>('summaryRows', 450),
-          fetchAllPart<ContractOperational, ContractPrivatePii>('contracts', 300),
-          fetchAllPart<ContractOperational>('previousContracts', 350),
-          fetchAllPart<VisitOperational, VisitPrivateLocation>('visits', 300),
-          fetchAllPart<KpiRecord>('kpiRecords', 450),
-          fetchAllPart<QualityIssue>('qualityIssues', 450),
-        ]);
+        // Load sequentially to avoid triggering parallel serverless cold starts on Vercel.
+        const summaryPart = await fetchAllPart<SheetSummaryRow>('summaryRows', 450);
+        const contractsPart = await fetchAllPart<ContractOperational, ContractPrivatePii>('contracts', 300);
+        const prevPart = await fetchAllPart<ContractOperational>('previousContracts', 350);
+        const visitsPart = await fetchAllPart<VisitOperational, VisitPrivateLocation>('visits', 300);
+        const kpiPart = await fetchAllPart<KpiRecord>('kpiRecords', 450);
+        const issuesPart = await fetchAllPart<QualityIssue>('qualityIssues', 450);
 
         setSheets(meta.sheets);
         setSummaryRows(summaryPart.items);
@@ -280,6 +290,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setDataRevision(meta.revision);
         revisionRef.current = meta.revision;
       } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          handleSessionExpired(err.message);
+          return;
+        }
         if (!silent) {
           setDataError(err instanceof Error ? err.message : 'Gagal memuat data dari server.');
         }
@@ -287,7 +301,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         if (!silent) setIsLoadingData(false);
       }
     },
-    [clearDataset]
+    [clearDataset, handleSessionExpired]
   );
 
   const refreshImports = useCallback(
@@ -314,6 +328,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
           clearDataset();
         }
       } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          handleSessionExpired(err.message);
+          return;
+        }
         if (!silent) {
           setDataError(err instanceof Error ? err.message : 'Gagal memuat daftar periode dari server.');
         }
@@ -321,21 +339,56 @@ export function AppProvider({ children }: { children: ReactNode }) {
         if (!silent) setIsLoadingData(false);
       }
     },
-    [activeImportId, clearDataset, loadDatasetById]
+    [activeImportId, clearDataset, loadDatasetById, handleSessionExpired]
   );
 
   useEffect(() => {
-    Promise.all([listOfflineDrafts(), listRecentOpenedLocal()])
-      .then(([drafts, recent]) => {
-        setOfflineDrafts(drafts);
-        setRecentOpenedNos(recent.map((r) => r.contractNo));
-      })
-      .finally(() => setReady(true));
+    let active = true;
+    const bootstrap = async () => {
+      try {
+        const [drafts, recent] = await Promise.all([listOfflineDrafts(), listRecentOpenedLocal()]);
+        if (active) {
+          setOfflineDrafts(drafts);
+          setRecentOpenedNos(recent.map((r) => r.contractNo));
+        }
+      } catch {
+        // Ignore IndexedDB lookup failure on startup
+      }
+
+      try {
+        const me = await apiMe();
+        if (!active) return;
+        setProfile(me.user);
+        setActiveSection(me.user.role === 'viewer' ? 'dashboard' : 'update_abrn');
+        setAuthNotice(null);
+        setDataRevision(me.revision);
+        revisionRef.current = me.revision;
+
+        const { imports: list } = await apiGetImports();
+        if (!active) return;
+        setImports(list);
+        if (list.length > 0) {
+          const nextId = list[0].importId;
+          setActiveImportId(nextId);
+          setFilters((prev) => ({ ...prev, periodId: nextId }));
+          await loadDatasetById(nextId, false);
+        }
+      } catch {
+        // Not signed in or cookie expired; show login screen silently
+      } finally {
+        if (active) setReady(true);
+      }
+    };
+    void bootstrap();
+    return () => {
+      active = false;
+    };
   }, []);
 
   const completeAuth = useCallback(
     async (token: string, user: UserProfile) => {
       setAuthToken(token);
+      setAuthNotice(null);
       setProfile(user);
       setActiveSection(user.role === 'viewer' ? 'dashboard' : 'update_abrn');
       await refreshImports(false);
@@ -351,6 +404,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
     setAuthToken(null);
     setProfile(null);
+    setAuthNotice(null);
     setImports([]);
     setActiveImportId('');
     setEditingContractNo(null);
@@ -728,6 +782,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     ready,
     isOnline,
     profile,
+    authNotice,
     completeAuth,
     signOut,
     activeSection,
