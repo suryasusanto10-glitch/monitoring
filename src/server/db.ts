@@ -7,20 +7,83 @@ import pg, { type Pool, type PoolClient } from 'pg';
 
 export type SqlParam = string | number | boolean | null;
 
-const POSTGRES_URL = (
-  process.env.DATABASE_URL ||
-  process.env.POSTGRES_URL ||
-  process.env.POSTGRES_PRISMA_URL ||
-  process.env.NEON_DATABASE_URL ||
-  ''
-).trim();
+const INVALID_PG_HOSTS = new Set(['base', 'host', 'hostname', 'example.com']);
 
-export const DB_DRIVER: 'postgres' | 'sqlite' = POSTGRES_URL ? 'postgres' : 'sqlite';
+/**
+ * Normalizes and validates a PostgreSQL connection URL.
+ * Rejects placeholders or non-URL strings that cause `pg-connection-string`
+ * to fall back to the bogus hostname `base` (`ENOTFOUND base`).
+ */
+export function normalizePostgresUrl(raw: string | undefined): string | null {
+  if (!raw) return null;
+  let value = raw.trim();
+  if (!value) return null;
+
+  // Strip accidental `VAR_NAME=` prefix
+  value = value.replace(/^(DATABASE_URL|POSTGRES_URL|POSTGRES_PRISMA_URL|NEON_DATABASE_URL)\s*=\s*/i, '').trim();
+
+  // Strip accidental Neon CLI copy prefix like `psql 'postgresql://...'`
+  if (/^psql\s+/i.test(value)) {
+    value = value.replace(/^psql\s+/i, '').trim();
+  }
+
+  // Strip matching outer quotes
+  if (
+    (value.startsWith('"') && value.endsWith('"')) ||
+    (value.startsWith("'") && value.endsWith("'"))
+  ) {
+    value = value.slice(1, -1).trim();
+  }
+
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') {
+      return null;
+    }
+    const host = parsed.hostname.trim().toLowerCase();
+    if (!host || INVALID_PG_HOSTS.has(host)) {
+      return null;
+    }
+    return value;
+  } catch {
+    return null;
+  }
+}
+
+let warnedInvalidPgUrl = false;
+
+function resolveActivePostgresUrl(): string | null {
+  const candidates = [
+    process.env.DATABASE_URL,
+    process.env.POSTGRES_URL,
+    process.env.POSTGRES_PRISMA_URL,
+    process.env.NEON_DATABASE_URL,
+  ];
+  for (const raw of candidates) {
+    if (!raw || !raw.trim()) continue;
+    const normalized = normalizePostgresUrl(raw);
+    if (normalized) return normalized;
+    if (!warnedInvalidPgUrl) {
+      warnedInvalidPgUrl = true;
+      console.warn('[db] Ignoring non-PostgreSQL or placeholder database URL; falling back to SQLite.');
+    }
+  }
+  return null;
+}
+
 export const IS_SERVERLESS = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
-export const IS_EPHEMERAL_STORAGE = DB_DRIVER === 'sqlite' && IS_SERVERLESS;
+
+export function getDbDriver(): 'postgres' | 'sqlite' {
+  return resolveActivePostgresUrl() ? 'postgres' : 'sqlite';
+}
+
+export function isEphemeralStorage(): boolean {
+  return getDbDriver() === 'sqlite' && IS_SERVERLESS;
+}
 
 let sqliteDb: DatabaseSync | null = null;
 let pgPool: Pool | null = null;
+let pgPoolUrl: string | null = null;
 let schemaReadyPromise: Promise<void> | null = null;
 let sqliteTxChain: Promise<void> = Promise.resolve();
 
@@ -49,13 +112,18 @@ export function getSqliteDb(): DatabaseSync {
 }
 
 function getPgPool(): Pool {
-  if (!pgPool) {
+  const url = resolveActivePostgresUrl();
+  if (!url) {
+    throw new Error('Valid PostgreSQL URL is not configured.');
+  }
+  if (!pgPool || pgPoolUrl !== url) {
+    pgPoolUrl = url;
     pgPool = new pg.Pool({
-      connectionString: POSTGRES_URL,
+      connectionString: url,
       max: IS_SERVERLESS ? 4 : 10,
       idleTimeoutMillis: 30_000,
       connectionTimeoutMillis: 15_000,
-      ssl: shouldUsePgSsl(POSTGRES_URL) ? { rejectUnauthorized: false } : undefined,
+      ssl: shouldUsePgSsl(url) ? { rejectUnauthorized: false } : undefined,
     });
   }
   return pgPool;
@@ -540,7 +608,7 @@ const POSTGRES_SCHEMA_SQL = `
 export function ensureDbSchema(): Promise<void> {
   if (schemaReadyPromise) return schemaReadyPromise;
   schemaReadyPromise = (async () => {
-    if (DB_DRIVER === 'postgres') {
+    if (getDbDriver() === 'postgres') {
       const pool = getPgPool();
       await pool.query(POSTGRES_SCHEMA_SQL);
     } else {
@@ -567,7 +635,7 @@ export async function dbGet<T = Record<string, unknown>>(
   sql: string,
   params: SqlParam[] = []
 ): Promise<T | undefined> {
-  if (DB_DRIVER === 'postgres') {
+  if (getDbDriver() === 'postgres') {
     const pgSql = toPgPlaceholders(sql);
     const client = pgTxStorage.getStore();
     const res = client
@@ -583,7 +651,7 @@ export async function dbAll<T = Record<string, unknown>>(
   sql: string,
   params: SqlParam[] = []
 ): Promise<T[]> {
-  if (DB_DRIVER === 'postgres') {
+  if (getDbDriver() === 'postgres') {
     const pgSql = toPgPlaceholders(sql);
     const client = pgTxStorage.getStore();
     const res = client
@@ -596,7 +664,7 @@ export async function dbAll<T = Record<string, unknown>>(
 }
 
 export async function dbRun(sql: string, params: SqlParam[] = []): Promise<void> {
-  if (DB_DRIVER === 'postgres') {
+  if (getDbDriver() === 'postgres') {
     const pgSql = toPgPlaceholders(sql);
     const client = pgTxStorage.getStore();
     if (client) {
@@ -633,7 +701,7 @@ export async function dbRunBatchInsert(
 }
 
 export async function withTransaction<T>(fn: () => Promise<T>): Promise<T> {
-  if (DB_DRIVER === 'postgres') {
+  if (getDbDriver() === 'postgres') {
     const existingClient = pgTxStorage.getStore();
     if (existingClient) return fn();
 

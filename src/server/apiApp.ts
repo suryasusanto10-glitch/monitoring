@@ -1,8 +1,6 @@
 import crypto from 'node:crypto';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import {
-  DB_DRIVER,
-  IS_EPHEMERAL_STORAGE,
   bumpDataRevision,
   dbAll,
   dbGet,
@@ -10,6 +8,8 @@ import {
   dbRunBatchInsert,
   ensureDbSchema,
   getDataRevision,
+  getDbDriver,
+  isEphemeralStorage,
   withTransaction,
   type SqlParam,
 } from './db.ts';
@@ -141,8 +141,8 @@ export function createApiApp() {
       res.json({
         ok: true,
         revision: await getDataRevision(),
-        driver: DB_DRIVER,
-        persistent: !IS_EPHEMERAL_STORAGE,
+        driver: getDbDriver(),
+        persistent: !isEphemeralStorage(),
       });
     } catch {
       res.status(500).json({ ok: false, error: 'Database tidak dapat diakses.' });
