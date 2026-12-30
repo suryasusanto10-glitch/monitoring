@@ -11,15 +11,20 @@ import {
 import { applyContractFilters, getFilterOptions } from '../lib/analytics';
 import {
   ApiError,
-  apiCommitImport,
   apiDeleteImport,
-  apiGetDataset,
+  apiFinalizeImport,
+  apiGetDatasetListPart,
+  apiGetDatasetMetaPart,
   apiGetImports,
   apiGetRevision,
   apiLogout,
   apiMarkContractOpened,
+  apiStartImport,
   apiUpdateContract,
+  apiUploadImportChunk,
+  buildJsonChunks,
   setAuthToken,
+  type ImportChunkKind,
 } from '../lib/apiClient';
 import {
   listOfflineDrafts,
@@ -224,18 +229,56 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setDataError(null);
       }
       try {
-        const data = await apiGetDataset(importId);
-        setSheets(data.sheets);
-        setSummaryRows(data.summaryRows);
-        setContracts(data.contracts);
-        setContractsPiiCache(data.contractsPii);
-        setPreviousContracts(data.previousContracts || []);
-        setVisits(data.visits);
-        setVisitsPiiCache(data.visitsPii);
-        setKpiRecords(data.kpiRecords);
-        setQualityIssues(data.qualityIssues);
-        setDataRevision(data.revision);
-        revisionRef.current = data.revision;
+        const meta = await apiGetDatasetMetaPart(importId);
+
+        const fetchAllPart = async <T, P = unknown>(kind: ImportChunkKind, limit = 400) => {
+          const allItems: T[] = [];
+          const allPii: Record<string, P> = {};
+          if ((meta.counts[kind] || 0) === 0) {
+            return { items: allItems, pii: allPii };
+          }
+          let offset: number | null = 0;
+          while (offset !== null) {
+            const page: { items: T[]; pii?: Record<string, P>; nextOffset: number | null; total: number } =
+              await apiGetDatasetListPart<T, P>(importId, kind, offset, limit);
+            if (page.items.length > 0) {
+              allItems.push(...page.items);
+            }
+            if (page.pii) {
+              Object.assign(allPii, page.pii);
+            }
+            offset = page.nextOffset;
+          }
+          return { items: allItems, pii: allPii };
+        };
+
+        const [
+          summaryPart,
+          contractsPart,
+          prevPart,
+          visitsPart,
+          kpiPart,
+          issuesPart,
+        ] = await Promise.all([
+          fetchAllPart<SheetSummaryRow>('summaryRows', 450),
+          fetchAllPart<ContractOperational, ContractPrivatePii>('contracts', 300),
+          fetchAllPart<ContractOperational>('previousContracts', 350),
+          fetchAllPart<VisitOperational, VisitPrivateLocation>('visits', 300),
+          fetchAllPart<KpiRecord>('kpiRecords', 450),
+          fetchAllPart<QualityIssue>('qualityIssues', 450),
+        ]);
+
+        setSheets(meta.sheets);
+        setSummaryRows(summaryPart.items);
+        setContracts(contractsPart.items);
+        setContractsPiiCache(contractsPart.pii);
+        setPreviousContracts(prevPart.items);
+        setVisits(visitsPart.items);
+        setVisitsPiiCache(visitsPart.pii);
+        setKpiRecords(kpiPart.items);
+        setQualityIssues(issuesPart.items);
+        setDataRevision(meta.revision);
+        revisionRef.current = meta.revision;
       } catch (err) {
         if (!silent) {
           setDataError(err instanceof Error ? err.message : 'Gagal memuat data dari server.');
@@ -372,9 +415,68 @@ export function AppProvider({ children }: { children: ReactNode }) {
       _rawBuffer: ArrayBuffer | null,
       onProgress?: (msg: string) => void
     ): Promise<string> => {
-      onProgress?.('Mengirim seluruh 26 worksheet ke database pusat...');
-      const { importId } = await apiCommitImport(bundle);
-      onProgress?.('Memuat ulang master ABR N dari server...');
+      const uploadPlan: Array<{
+        kind: ImportChunkKind;
+        items: unknown[];
+        piiMap?: Record<string, unknown>;
+      }> = [];
+
+      const pushChunks = <T, P = unknown>(
+        kind: ImportChunkKind,
+        items: T[] | undefined,
+        getPiiEntry?: (item: T) => { key: string; value: P } | null
+      ) => {
+        const built = buildJsonChunks(items || [], { maxBytes: 1_000_000, getPiiEntry });
+        for (const c of built) {
+          uploadPlan.push({
+            kind,
+            items: c.items,
+            piiMap: c.piiMap as Record<string, unknown> | undefined,
+          });
+        }
+      };
+
+      pushChunks('summaryRows', bundle.summaryRows);
+      pushChunks('contracts', bundle.contracts, (c) => {
+        const pii = bundle.contractsPii?.[c.contractKey];
+        return pii ? { key: c.contractKey, value: pii } : null;
+      });
+      pushChunks('previousContracts', bundle.previousContracts);
+      pushChunks('visits', bundle.visits, (v) => {
+        const pii = bundle.visitsPii?.[v.visitId];
+        return pii ? { key: v.visitId, value: pii } : null;
+      });
+      pushChunks('kpiRecords', bundle.kpiRecords);
+      pushChunks('qualityIssues', bundle.qualityIssues);
+
+      onProgress?.('Menyiapkan sesi impor...');
+      const { importId } = await apiStartImport({
+        periodLabel: bundle.periodLabel,
+        fileName: bundle.fileName,
+        fileSizeBytes: bundle.fileSizeBytes,
+        fileHash: bundle.fileHash,
+        referenceDate: bundle.referenceDate,
+        sheets: bundle.sheets || [],
+      });
+
+      try {
+        const total = uploadPlan.length;
+        for (let i = 0; i < total; i++) {
+          const chunk = uploadPlan[i];
+          const pct = Math.round(((i + 1) / total) * 100);
+          onProgress?.(`Mengirim ${i + 1}/${total} (${pct}%)...`);
+          await apiUploadImportChunk(importId, chunk);
+        }
+
+        onProgress?.('Menyelesaikan impor...');
+        await apiFinalizeImport(importId);
+      } catch (err) {
+        // Best-effort cleanup of half-uploaded import session
+        await apiDeleteImport(importId).catch(() => undefined);
+        throw err;
+      }
+
+      onProgress?.('Memuat data dari server...');
       const { imports: list } = await apiGetImports();
       setImports(list);
       setActiveImportId(importId);

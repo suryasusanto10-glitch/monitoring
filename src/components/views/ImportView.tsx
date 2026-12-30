@@ -151,12 +151,12 @@ export function ImportView() {
       {preview && (
         <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
           <div className="p-5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-4">
-            <div>
+            <div className="min-w-0">
               <p className="text-xs text-teal-700 font-medium mb-0.5">Preview Sebelum Simpan ke Server</p>
-              <h3 className="text-base font-semibold text-slate-900">
+              <h3 className="text-base font-semibold text-slate-900 break-words">
                 {preview.fileName} · {preview.periodLabel}
               </h3>
-              <p className="text-xs text-slate-500 mt-0.5 font-mono">
+              <p className="text-xs text-slate-500 mt-0.5 font-mono break-all">
                 Hash arsip: {preview.fileHash} · {(preview.fileSizeBytes / 1024).toFixed(1)} KB
               </p>
             </div>

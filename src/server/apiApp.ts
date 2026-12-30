@@ -320,7 +320,7 @@ export function createApiApp() {
 
   // --- DATASET REVISION & IMPORTS ---
   app.get('/api/dataset/revision', standardJson, requireAuth, (_req: AuthenticatedRequest, res: Response) => {
-    const latest = db.prepare(`SELECT import_id FROM workbook_imports ORDER BY imported_at DESC LIMIT 1`).get() as { import_id: string } | undefined;
+    const latest = db.prepare(`SELECT import_id FROM workbook_imports WHERE status != 'importing' ORDER BY imported_at DESC LIMIT 1`).get() as { import_id: string } | undefined;
     res.json({
       revision: getDataRevision(),
       latestImportId: latest?.import_id || '',
@@ -328,8 +328,416 @@ export function createApiApp() {
   });
 
   app.get('/api/imports', standardJson, requireAuth, (_req: AuthenticatedRequest, res: Response) => {
-    const rows = db.prepare(`SELECT * FROM workbook_imports ORDER BY imported_at DESC`).all() as Record<string, unknown>[];
+    const rows = db.prepare(`SELECT * FROM workbook_imports WHERE status != 'importing' ORDER BY imported_at DESC`).all() as Record<string, unknown>[];
     res.json({ imports: rows.map(rowToImport), revision: getDataRevision() });
+  });
+
+  const MAX_CHUNK_ITEMS = 2500;
+  const MAX_PART_RESPONSE_BYTES = 1_400_000;
+  const VALID_CHUNK_KINDS = new Set([
+    'summaryRows',
+    'contracts',
+    'previousContracts',
+    'visits',
+    'kpiRecords',
+    'qualityIssues',
+  ]);
+
+  function insertWorkbookSheets(importId: string, sheets: ParsedWorkbookBundle['sheets']) {
+    const insSheet = db.prepare(`
+      INSERT OR REPLACE INTO workbook_sheets (
+        import_id, sheet_id, sheet_name, category, row_count, col_count,
+        headers_json, error_count, empty_cell_count, hidden_row_count,
+        hidden_col_count, external_ref_count, parse_status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const s of sheets || []) {
+      insSheet.run(
+        importId, s.sheetId, s.sheetName, s.category, s.rowCount, s.colCount,
+        JSON.stringify(s.headers || []), s.errorCount, s.emptyCellCount,
+        s.hiddenRowCount, s.hiddenColCount, s.externalRefCount, s.parseStatus
+      );
+    }
+  }
+
+  function insertSummaryRowsBatch(importId: string, rows: ParsedWorkbookBundle['summaryRows']) {
+    const insSummary = db.prepare(`
+      INSERT OR REPLACE INTO summary_rows (
+        import_id, row_id, sheet_name, row_index, values_json, formulas_json, has_error
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const sr of rows || []) {
+      insSummary.run(
+        importId, sr.rowId, sr.sheetName, sr.rowIndex,
+        JSON.stringify(sr.values || []), JSON.stringify(sr.formulas || []), sr.hasError ? 1 : 0
+      );
+    }
+  }
+
+  function insertContractsBatch(
+    importId: string,
+    contracts: ParsedWorkbookBundle['contracts'],
+    contractsPii: ParsedWorkbookBundle['contractsPii'] | undefined,
+    periodLabel: string,
+    actorUid: string,
+    actorName: string,
+    now: string
+  ) {
+    const insContract = db.prepare(`
+      INSERT OR REPLACE INTO contracts (
+        import_id, contract_no, contract_key, customer_initials, customer_name,
+        billing_address, phone, lkp_comments, employment_info, residence_status,
+        period_label, product, customer_category, bucket_awal, bucket_aktual,
+        bucket_prediksi, bucket_closing, os_pokok, os_pokok_awal, angs_tertunggak,
+        amount_paid, overdue_days, od_prediksi, angsuran_ke, tenor, due_date,
+        paid_date, paid_type, aro, arh, fac1, fac2, fa_cor, sc, collector,
+        classification, delq_code, status_kontrak, status_pembayaran,
+        kecamatan, kelurahan, handling_status, operational_update_date,
+        officer_note, visit_result, follow_up_action, extra_note,
+        source_sheet, has_duplicate, is_paid_off, version, updated_by_uid, updated_by_name, updated_at
+      ) VALUES (
+        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+        1, ?, ?, ?
+      )
+    `);
+    for (const c of contracts) {
+      const pii = contractsPii?.[c.contractKey];
+      insContract.run(
+        importId,
+        String(c.contractNo).toUpperCase(),
+        c.contractKey,
+        c.customerInitials ?? null,
+        pii?.customerName ?? null,
+        pii?.billingAddress ?? null,
+        pii?.phone ?? null,
+        pii?.lkpComments ?? null,
+        pii?.employmentInfo ?? null,
+        pii?.residenceStatus ?? null,
+        c.periodLabel ?? periodLabel ?? null,
+        c.product ?? null,
+        c.customerCategory ?? null,
+        c.bucketAwal ?? null,
+        c.bucketAktual ?? null,
+        c.bucketPrediksi ?? null,
+        c.bucketClosing ?? null,
+        c.osPokok ?? null,
+        c.osPokokAwal ?? null,
+        c.angsTertunggak ?? null,
+        c.amountPaid ?? null,
+        c.overdueDays ?? null,
+        c.odPrediksi ?? null,
+        c.angsuranKe ?? null,
+        c.tenor ?? null,
+        c.dueDate ?? null,
+        c.paidDate ?? null,
+        c.paidType ?? null,
+        c.aro ?? null,
+        c.arh ?? null,
+        c.fac1 ?? null,
+        c.fac2 ?? null,
+        c.faCor ?? null,
+        c.sc ?? null,
+        c.collector ?? null,
+        c.classification ?? null,
+        c.delqCode ?? null,
+        c.statusKontrak ?? null,
+        c.statusPembayaran ?? null,
+        c.kecamatan ?? null,
+        c.kelurahan ?? null,
+        c.handlingStatus ?? 'Belum Dihubungi',
+        c.operationalUpdateDate ?? null,
+        c.officerNote ?? null,
+        c.visitResult ?? null,
+        c.followUpAction ?? null,
+        c.extraNote ?? null,
+        c.sourceSheet || 'ABR N',
+        c.hasDuplicate ? 1 : 0,
+        c.isPaidOff ? 1 : 0,
+        actorUid,
+        actorName,
+        now
+      );
+    }
+  }
+
+  function insertPreviousContractsBatch(importId: string, rows: ParsedWorkbookBundle['previousContracts']) {
+    const insPrev = db.prepare(`
+      INSERT OR REPLACE INTO previous_contracts (import_id, contract_key, contract_no, payload_json)
+      VALUES (?, ?, ?, ?)
+    `);
+    for (const pc of rows || []) {
+      insPrev.run(importId, pc.contractKey, String(pc.contractNo).toUpperCase(), JSON.stringify(pc));
+    }
+  }
+
+  function insertVisitsBatch(
+    importId: string,
+    visits: ParsedWorkbookBundle['visits'],
+    visitsPii: ParsedWorkbookBundle['visitsPii'] | undefined
+  ) {
+    const insVisit = db.prepare(`
+      INSERT OR REPLACE INTO visits (
+        import_id, visit_id, contract_no, visit_date, collector, kecamatan,
+        lokasi_kunjungan, bertemu_dengan, status_konsumen, status_alamat,
+        bukti_pembayaran, info_pekerjaan, kasus_utama, layak_wo,
+        prediksi_penyelesaian, source_row, pii_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const v of visits || []) {
+      const vPii = visitsPii?.[v.visitId];
+      insVisit.run(
+        importId, v.visitId, v.contractNo ?? null, v.visitDate ?? null, v.collector ?? null,
+        v.kecamatan ?? null, v.lokasiKunjungan ?? null, v.bertemuDengan ?? null,
+        v.statusKonsumen ?? null, v.statusAlamat ?? null, v.buktiPembayaran ?? null,
+        v.infoPekerjaan ?? null, v.kasusUtama ?? null, v.layakWo ?? null,
+        v.prediksiPenyelesaian ?? null, v.sourceRow || 0, vPii ? JSON.stringify(vPii) : null
+      );
+    }
+  }
+
+  function insertKpiRecordsBatch(importId: string, rows: ParsedWorkbookBundle['kpiRecords']) {
+    const insKpi = db.prepare(`
+      INSERT OR REPLACE INTO kpi_records (import_id, kpi_id, payload_json) VALUES (?, ?, ?)
+    `);
+    for (const k of rows || []) {
+      insKpi.run(importId, k.kpiId, JSON.stringify(k));
+    }
+  }
+
+  function insertQualityIssuesBatch(importId: string, rows: ParsedWorkbookBundle['qualityIssues']) {
+    const insIssue = db.prepare(`
+      INSERT OR REPLACE INTO quality_issues (import_id, issue_id, payload_json) VALUES (?, ?, ?)
+    `);
+    for (const qi of rows || []) {
+      insIssue.run(importId, qi.issueId, JSON.stringify(qi));
+    }
+  }
+
+  function loadSheetList(importId: string) {
+    const sheetRows = db.prepare(`SELECT * FROM workbook_sheets WHERE import_id = ?`).all(importId) as Record<string, unknown>[];
+    return sheetRows.map((s) => ({
+      sheetId: String(s.sheet_id),
+      importId: String(s.import_id),
+      sheetName: String(s.sheet_name),
+      category: String(s.category),
+      rowCount: Number(s.row_count) || 0,
+      colCount: Number(s.col_count) || 0,
+      headers: JSON.parse(String(s.headers_json || '[]')),
+      errorCount: Number(s.error_count) || 0,
+      emptyCellCount: Number(s.empty_cell_count) || 0,
+      hiddenRowCount: Number(s.hidden_row_count) || 0,
+      hiddenColCount: Number(s.hidden_col_count) || 0,
+      externalRefCount: Number(s.external_ref_count) || 0,
+      parseStatus: String(s.parse_status),
+    }));
+  }
+
+  // Chunked import endpoints (safe for Vercel 4.5 MB serverless payload limit)
+  app.post('/api/imports/start', standardJson, requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    if (!canImportData(req.user?.role)) {
+      res.status(403).json({ error: 'Hanya Administrator atau Kepala Cabang yang dapat melakukan impor data awal Excel.' });
+      return;
+    }
+
+    try {
+      const { periodLabel, fileName, fileSizeBytes, fileHash, referenceDate, sheets } = (req.body || {}) as {
+        periodLabel?: string;
+        fileName?: string;
+        fileSizeBytes?: number;
+        fileHash?: string;
+        referenceDate?: string;
+        sheets?: ParsedWorkbookBundle['sheets'];
+      };
+
+      const cleanFileName = String(fileName || '').trim();
+      if (!cleanFileName) {
+        res.status(400).json({ error: 'Nama file workbook wajib diisi.' });
+        return;
+      }
+
+      const safeHash = String(fileHash || 'xlsx').replace(/[^a-zA-Z0-9]/g, '').slice(0, 8) || 'xlsx';
+      const importId = `imp_${Date.now()}_${safeHash}`;
+      const now = new Date().toISOString();
+      const safeSheets = Array.isArray(sheets) ? sheets : [];
+
+      withTransaction(() => {
+        db.prepare(`
+          INSERT INTO workbook_imports (
+            import_id, period_label, file_name, file_size_bytes, file_hash,
+            sheet_count, total_contracts, total_visits, total_quality_issues,
+            status, imported_by, imported_by_name, imported_at, reference_date
+          ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, 'importing', ?, ?, ?, ?)
+        `).run(
+          importId,
+          String(periodLabel || 'Periode Aktif'),
+          cleanFileName,
+          Number(fileSizeBytes) || 0,
+          String(fileHash || ''),
+          safeSheets.length,
+          req.user!.uid,
+          req.user!.displayName,
+          now,
+          referenceDate || now.slice(0, 10)
+        );
+
+        insertWorkbookSheets(importId, safeSheets);
+      });
+
+      res.status(201).json({ importId });
+    } catch (err) {
+      console.error('Import start error:', err);
+      res.status(500).json({ error: 'Gagal memulai sesi impor data awal ke database server.' });
+    }
+  });
+
+  app.post('/api/imports/:importId/chunk', standardJson, requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    if (!canImportData(req.user?.role)) {
+      res.status(403).json({ error: 'Hanya Administrator atau Kepala Cabang yang dapat melakukan impor data awal Excel.' });
+      return;
+    }
+
+    try {
+      const importId = String(req.params.importId || '');
+      const impRow = db.prepare(`SELECT status, period_label FROM workbook_imports WHERE import_id = ?`).get(importId) as
+        | { status: string; period_label: string }
+        | undefined;
+      if (!impRow) {
+        res.status(404).json({ error: 'Sesi impor tidak ditemukan.' });
+        return;
+      }
+      if (impRow.status !== 'importing') {
+        res.status(409).json({ error: 'Sesi impor ini sudah selesai dan tidak dapat diubah lagi.' });
+        return;
+      }
+
+      const { kind, items, piiMap } = (req.body || {}) as {
+        kind?: string;
+        items?: unknown[];
+        piiMap?: Record<string, unknown>;
+      };
+
+      if (!kind || !VALID_CHUNK_KINDS.has(kind)) {
+        res.status(400).json({ error: 'Jenis bagian data impor tidak valid.' });
+        return;
+      }
+      if (!Array.isArray(items) || items.length > MAX_CHUNK_ITEMS) {
+        res.status(400).json({ error: 'Isi bagian data impor tidak valid atau terlalu banyak.' });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      withTransaction(() => {
+        switch (kind) {
+          case 'summaryRows':
+            insertSummaryRowsBatch(importId, items as ParsedWorkbookBundle['summaryRows']);
+            break;
+          case 'contracts':
+            insertContractsBatch(
+              importId,
+              items as ParsedWorkbookBundle['contracts'],
+              piiMap as ParsedWorkbookBundle['contractsPii'] | undefined,
+              impRow.period_label || 'Periode Aktif',
+              req.user!.uid,
+              req.user!.displayName,
+              now
+            );
+            break;
+          case 'previousContracts':
+            insertPreviousContractsBatch(importId, items as ParsedWorkbookBundle['previousContracts']);
+            break;
+          case 'visits':
+            insertVisitsBatch(
+              importId,
+              items as ParsedWorkbookBundle['visits'],
+              piiMap as ParsedWorkbookBundle['visitsPii'] | undefined
+            );
+            break;
+          case 'kpiRecords':
+            insertKpiRecordsBatch(importId, items as ParsedWorkbookBundle['kpiRecords']);
+            break;
+          case 'qualityIssues':
+            insertQualityIssuesBatch(importId, items as ParsedWorkbookBundle['qualityIssues']);
+            break;
+        }
+      });
+
+      res.json({ ok: true, inserted: items.length });
+    } catch (err) {
+      console.error('Import chunk error:', err);
+      res.status(500).json({ error: 'Gagal menyimpan sebagian data impor ke database server.' });
+    }
+  });
+
+  app.post('/api/imports/:importId/finalize', standardJson, requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    if (!canImportData(req.user?.role)) {
+      res.status(403).json({ error: 'Hanya Administrator atau Kepala Cabang yang dapat melakukan impor data awal Excel.' });
+      return;
+    }
+
+    try {
+      const importId = String(req.params.importId || '');
+      const impRow = db.prepare(`SELECT status, file_name FROM workbook_imports WHERE import_id = ?`).get(importId) as
+        | { status: string; file_name: string }
+        | undefined;
+      if (!impRow) {
+        res.status(404).json({ error: 'Sesi impor tidak ditemukan.' });
+        return;
+      }
+      if (impRow.status !== 'importing') {
+        res.status(409).json({ error: 'Sesi impor ini sudah difinalisasi.' });
+        return;
+      }
+
+      const result = withTransaction(() => {
+        const countOf = (table: string) => {
+          const row = db.prepare(`SELECT COUNT(*) AS cnt FROM ${table} WHERE import_id = ?`).get(importId) as { cnt: number };
+          return Number(row?.cnt) || 0;
+        };
+        const sheetCount = countOf('workbook_sheets');
+        const totalContracts = countOf('contracts');
+        const totalPrev = countOf('previous_contracts');
+        const totalVisits = countOf('visits');
+        const totalIssues = countOf('quality_issues');
+        const status = totalIssues > 0 ? 'completed_with_warnings' : 'completed';
+
+        db.prepare(`
+          UPDATE workbook_imports
+          SET sheet_count = ?, total_contracts = ?, total_visits = ?, total_quality_issues = ?, status = ?
+          WHERE import_id = ?
+        `).run(sheetCount, totalContracts, totalVisits, totalIssues, status, importId);
+
+        writeServerAuditLog({
+          actorUid: req.user!.uid,
+          actorName: req.user!.displayName,
+          actorRole: req.user!.role,
+          action: 'IMPORT_EXCEL',
+          resourceType: 'workbook_import',
+          resourceId: importId,
+          summary: `Impor data awal ${impRow.file_name} (${sheetCount} sheet, ${totalContracts} kontrak master ABR N, ${totalPrev} pembanding ABR N-1).`,
+        });
+
+        const revision = bumpDataRevision();
+        return {
+          revision,
+          counts: {
+            sheets: sheetCount,
+            contracts: totalContracts,
+            previousContracts: totalPrev,
+            visits: totalVisits,
+            qualityIssues: totalIssues,
+          },
+        };
+      });
+
+      res.json({ importId, ...result });
+    } catch (err) {
+      console.error('Import finalize error:', err);
+      res.status(500).json({ error: 'Gagal menyelesaikan penyimpanan impor di database server.' });
+    }
   });
 
   app.post('/api/imports/commit', importJson, requireAuth, (req: AuthenticatedRequest, res: Response) => {
@@ -374,154 +782,21 @@ export function createApiApp() {
           bundle.referenceDate || now.slice(0, 10)
         );
 
-        const insSheet = db.prepare(`
-          INSERT OR REPLACE INTO workbook_sheets (
-            import_id, sheet_id, sheet_name, category, row_count, col_count,
-            headers_json, error_count, empty_cell_count, hidden_row_count,
-            hidden_col_count, external_ref_count, parse_status
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `);
-        for (const s of bundle.sheets || []) {
-          insSheet.run(
-            importId, s.sheetId, s.sheetName, s.category, s.rowCount, s.colCount,
-            JSON.stringify(s.headers || []), s.errorCount, s.emptyCellCount,
-            s.hiddenRowCount, s.hiddenColCount, s.externalRefCount, s.parseStatus
-          );
-        }
-
-        const insSummary = db.prepare(`
-          INSERT OR REPLACE INTO summary_rows (
-            import_id, row_id, sheet_name, row_index, values_json, formulas_json, has_error
-          ) VALUES (?, ?, ?, ?, ?, ?, ?)
-        `);
-        for (const sr of bundle.summaryRows || []) {
-          insSummary.run(
-            importId, sr.rowId, sr.sheetName, sr.rowIndex,
-            JSON.stringify(sr.values || []), JSON.stringify(sr.formulas || []), sr.hasError ? 1 : 0
-          );
-        }
-
-        const insContract = db.prepare(`
-          INSERT OR REPLACE INTO contracts (
-            import_id, contract_no, contract_key, customer_initials, customer_name,
-            billing_address, phone, lkp_comments, employment_info, residence_status,
-            period_label, product, customer_category, bucket_awal, bucket_aktual,
-            bucket_prediksi, bucket_closing, os_pokok, os_pokok_awal, angs_tertunggak,
-            amount_paid, overdue_days, od_prediksi, angsuran_ke, tenor, due_date,
-            paid_date, paid_type, aro, arh, fac1, fac2, fa_cor, sc, collector,
-            classification, delq_code, status_kontrak, status_pembayaran,
-            kecamatan, kelurahan, handling_status, operational_update_date,
-            officer_note, visit_result, follow_up_action, extra_note,
-            source_sheet, has_duplicate, is_paid_off, version, updated_by_uid, updated_by_name, updated_at
-          ) VALUES (
-            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-            1, ?, ?, ?
-          )
-        `);
-
-        for (const c of bundle.contracts) {
-          const pii = bundle.contractsPii?.[c.contractKey];
-          insContract.run(
-            importId,
-            String(c.contractNo).toUpperCase(),
-            c.contractKey,
-            c.customerInitials ?? null,
-            pii?.customerName ?? null,
-            pii?.billingAddress ?? null,
-            pii?.phone ?? null,
-            pii?.lkpComments ?? null,
-            pii?.employmentInfo ?? null,
-            pii?.residenceStatus ?? null,
-            c.periodLabel ?? bundle.periodLabel ?? null,
-            c.product ?? null,
-            c.customerCategory ?? null,
-            c.bucketAwal ?? null,
-            c.bucketAktual ?? null,
-            c.bucketPrediksi ?? null,
-            c.bucketClosing ?? null,
-            c.osPokok ?? null,
-            c.osPokokAwal ?? null,
-            c.angsTertunggak ?? null,
-            c.amountPaid ?? null,
-            c.overdueDays ?? null,
-            c.odPrediksi ?? null,
-            c.angsuranKe ?? null,
-            c.tenor ?? null,
-            c.dueDate ?? null,
-            c.paidDate ?? null,
-            c.paidType ?? null,
-            c.aro ?? null,
-            c.arh ?? null,
-            c.fac1 ?? null,
-            c.fac2 ?? null,
-            c.faCor ?? null,
-            c.sc ?? null,
-            c.collector ?? null,
-            c.classification ?? null,
-            c.delqCode ?? null,
-            c.statusKontrak ?? null,
-            c.statusPembayaran ?? null,
-            c.kecamatan ?? null,
-            c.kelurahan ?? null,
-            c.handlingStatus ?? 'Belum Dihubungi',
-            c.operationalUpdateDate ?? null,
-            c.officerNote ?? null,
-            c.visitResult ?? null,
-            c.followUpAction ?? null,
-            c.extraNote ?? null,
-            c.sourceSheet || 'ABR N',
-            c.hasDuplicate ? 1 : 0,
-            c.isPaidOff ? 1 : 0,
-            req.user!.uid,
-            req.user!.displayName,
-            now
-          );
-        }
-
-        const insPrev = db.prepare(`
-          INSERT OR REPLACE INTO previous_contracts (import_id, contract_key, contract_no, payload_json)
-          VALUES (?, ?, ?, ?)
-        `);
-        for (const pc of bundle.previousContracts || []) {
-          insPrev.run(importId, pc.contractKey, String(pc.contractNo).toUpperCase(), JSON.stringify(pc));
-        }
-
-        const insVisit = db.prepare(`
-          INSERT OR REPLACE INTO visits (
-            import_id, visit_id, contract_no, visit_date, collector, kecamatan,
-            lokasi_kunjungan, bertemu_dengan, status_konsumen, status_alamat,
-            bukti_pembayaran, info_pekerjaan, kasus_utama, layak_wo,
-            prediksi_penyelesaian, source_row, pii_json
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `);
-        for (const v of bundle.visits || []) {
-          const vPii = bundle.visitsPii?.[v.visitId];
-          insVisit.run(
-            importId, v.visitId, v.contractNo ?? null, v.visitDate ?? null, v.collector ?? null,
-            v.kecamatan ?? null, v.lokasiKunjungan ?? null, v.bertemuDengan ?? null,
-            v.statusKonsumen ?? null, v.statusAlamat ?? null, v.buktiPembayaran ?? null,
-            v.infoPekerjaan ?? null, v.kasusUtama ?? null, v.layakWo ?? null,
-            v.prediksiPenyelesaian ?? null, v.sourceRow || 0, vPii ? JSON.stringify(vPii) : null
-          );
-        }
-
-        const insKpi = db.prepare(`
-          INSERT OR REPLACE INTO kpi_records (import_id, kpi_id, payload_json) VALUES (?, ?, ?)
-        `);
-        for (const k of bundle.kpiRecords || []) {
-          insKpi.run(importId, k.kpiId, JSON.stringify(k));
-        }
-
-        const insIssue = db.prepare(`
-          INSERT OR REPLACE INTO quality_issues (import_id, issue_id, payload_json) VALUES (?, ?, ?)
-        `);
-        for (const qi of bundle.qualityIssues || []) {
-          insIssue.run(importId, qi.issueId, JSON.stringify(qi));
-        }
+        insertWorkbookSheets(importId, bundle.sheets || []);
+        insertSummaryRowsBatch(importId, bundle.summaryRows || []);
+        insertContractsBatch(
+          importId,
+          bundle.contracts,
+          bundle.contractsPii,
+          String(bundle.periodLabel || 'Periode Aktif'),
+          req.user!.uid,
+          req.user!.displayName,
+          now
+        );
+        insertPreviousContractsBatch(importId, bundle.previousContracts || []);
+        insertVisitsBatch(importId, bundle.visits || [], bundle.visitsPii);
+        insertKpiRecordsBatch(importId, bundle.kpiRecords || []);
+        insertQualityIssuesBatch(importId, bundle.qualityIssues || []);
 
         writeServerAuditLog({
           actorUid: req.user!.uid,
@@ -543,6 +818,178 @@ export function createApiApp() {
     }
   });
 
+  // Byte-budgeted paginated dataset reader (safe for Vercel 4.5 MB serverless response limit)
+  app.get('/api/imports/:importId/dataset/part', standardJson, requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const importId = String(req.params.importId || '');
+      const kind = String(req.query.kind || 'meta');
+      const rawOffset = Number(req.query.offset ?? 0);
+      const rawLimit = Number(req.query.limit ?? 400);
+      const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
+      const limit = Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.min(Math.floor(rawLimit), 1000) : 400;
+
+      const impRow = db.prepare(`SELECT * FROM workbook_imports WHERE import_id = ?`).get(importId) as Record<string, unknown> | undefined;
+      if (!impRow) {
+        res.status(404).json({ error: 'Arsip periode tidak ditemukan.' });
+        return;
+      }
+
+      if (kind === 'meta') {
+        const countOf = (table: string) => {
+          const row = db.prepare(`SELECT COUNT(*) AS cnt FROM ${table} WHERE import_id = ?`).get(importId) as { cnt: number };
+          return Number(row?.cnt) || 0;
+        };
+        res.json({
+          importMeta: rowToImport(impRow),
+          revision: getDataRevision(),
+          sheets: loadSheetList(importId),
+          counts: {
+            summaryRows: countOf('summary_rows'),
+            contracts: countOf('contracts'),
+            previousContracts: countOf('previous_contracts'),
+            visits: countOf('visits'),
+            kpiRecords: countOf('kpi_records'),
+            qualityIssues: countOf('quality_issues'),
+          },
+        });
+        return;
+      }
+
+      if (!VALID_CHUNK_KINDS.has(kind)) {
+        res.status(400).json({ error: 'Parameter kind tidak valid.' });
+        return;
+      }
+
+      const allowPii = canAccessPii(req.user?.role);
+
+      function trimToByteBudget<T, P = unknown>(
+        rows: T[],
+        total: number,
+        getPii?: (item: T) => { key: string; value: P } | null
+      ) {
+        const outItems: T[] = [];
+        const outPii: Record<string, P> | undefined = getPii ? {} : undefined;
+        let usedBytes = 128;
+
+        for (const item of rows) {
+          let itemBytes = Buffer.byteLength(JSON.stringify(item), 'utf8') + 2;
+          const piiEntry = getPii ? getPii(item) : null;
+          if (piiEntry) {
+            itemBytes +=
+              Buffer.byteLength(JSON.stringify(piiEntry.key), 'utf8') +
+              Buffer.byteLength(JSON.stringify(piiEntry.value), 'utf8') +
+              4;
+          }
+
+          if (outItems.length > 0 && usedBytes + itemBytes > MAX_PART_RESPONSE_BYTES) {
+            break;
+          }
+          outItems.push(item);
+          if (piiEntry && outPii) {
+            outPii[piiEntry.key] = piiEntry.value;
+          }
+          usedBytes += itemBytes;
+        }
+
+        const nextOffset = offset + outItems.length < total && outItems.length > 0 ? offset + outItems.length : null;
+        return outPii
+          ? { items: outItems, pii: outPii, nextOffset, total }
+          : { items: outItems, nextOffset, total };
+      }
+
+      switch (kind) {
+        case 'summaryRows': {
+          const total = Number((db.prepare(`SELECT COUNT(*) AS cnt FROM summary_rows WHERE import_id = ?`).get(importId) as { cnt: number }).cnt) || 0;
+          const rows = db.prepare(`SELECT * FROM summary_rows WHERE import_id = ? ORDER BY row_id ASC LIMIT ? OFFSET ?`).all(importId, limit, offset) as Record<string, unknown>[];
+          const items = rows.map((sr) => ({
+            rowId: String(sr.row_id),
+            importId: String(sr.import_id),
+            sheetName: String(sr.sheet_name),
+            rowIndex: Number(sr.row_index) || 0,
+            values: JSON.parse(String(sr.values_json || '[]')),
+            formulas: JSON.parse(String(sr.formulas_json || '[]')),
+            hasError: Boolean(sr.has_error),
+          }));
+          res.json(trimToByteBudget(items, total));
+          return;
+        }
+        case 'contracts': {
+          const total = Number((db.prepare(`SELECT COUNT(*) AS cnt FROM contracts WHERE import_id = ?`).get(importId) as { cnt: number }).cnt) || 0;
+          const rows = db.prepare(`SELECT * FROM contracts WHERE import_id = ? ORDER BY contract_no ASC LIMIT ? OFFSET ?`).all(importId, limit, offset) as Record<string, unknown>[];
+          const piiByContract = new Map<string, ReturnType<typeof rowToContractPii>>();
+          if (allowPii) {
+            for (const r of rows) {
+              const p = rowToContractPii(r);
+              piiByContract.set(p.contractKey, p);
+            }
+          }
+          const items = rows.map(rowToContractOperational);
+          const out = trimToByteBudget(
+            items,
+            total,
+            allowPii
+              ? (op) => {
+                  const p = piiByContract.get(op.contractKey);
+                  return p ? { key: p.contractKey, value: p } : null;
+                }
+              : undefined
+          );
+          res.json(out);
+          return;
+        }
+        case 'previousContracts': {
+          const total = Number((db.prepare(`SELECT COUNT(*) AS cnt FROM previous_contracts WHERE import_id = ?`).get(importId) as { cnt: number }).cnt) || 0;
+          const rows = db.prepare(`SELECT payload_json FROM previous_contracts WHERE import_id = ? ORDER BY contract_key ASC LIMIT ? OFFSET ?`).all(importId, limit, offset) as { payload_json: string }[];
+          const items = rows.map((p) => JSON.parse(p.payload_json));
+          res.json(trimToByteBudget(items, total));
+          return;
+        }
+        case 'visits': {
+          const total = Number((db.prepare(`SELECT COUNT(*) AS cnt FROM visits WHERE import_id = ?`).get(importId) as { cnt: number }).cnt) || 0;
+          const rows = db.prepare(`SELECT * FROM visits WHERE import_id = ? ORDER BY source_row ASC, visit_id ASC LIMIT ? OFFSET ?`).all(importId, limit, offset) as Record<string, unknown>[];
+          const piiByVisit = new Map<string, ReturnType<typeof parseVisitPii>>();
+          if (allowPii) {
+            for (const vr of rows) {
+              const vp = parseVisitPii(vr);
+              if (vp) piiByVisit.set(vp.visitId, vp);
+            }
+          }
+          const items = rows.map(rowToVisit);
+          res.json(
+            trimToByteBudget(
+              items,
+              total,
+              allowPii
+                ? (v) => {
+                    const vp = piiByVisit.get(v.visitId);
+                    return vp ? { key: vp.visitId, value: vp } : null;
+                  }
+                : undefined
+            )
+          );
+          return;
+        }
+        case 'kpiRecords': {
+          const total = Number((db.prepare(`SELECT COUNT(*) AS cnt FROM kpi_records WHERE import_id = ?`).get(importId) as { cnt: number }).cnt) || 0;
+          const rows = db.prepare(`SELECT payload_json FROM kpi_records WHERE import_id = ? ORDER BY kpi_id ASC LIMIT ? OFFSET ?`).all(importId, limit, offset) as { payload_json: string }[];
+          const items = rows.map((k) => JSON.parse(k.payload_json));
+          res.json(trimToByteBudget(items, total));
+          return;
+        }
+        case 'qualityIssues': {
+          const total = Number((db.prepare(`SELECT COUNT(*) AS cnt FROM quality_issues WHERE import_id = ?`).get(importId) as { cnt: number }).cnt) || 0;
+          const rows = db.prepare(`SELECT payload_json FROM quality_issues WHERE import_id = ? ORDER BY issue_id ASC LIMIT ? OFFSET ?`).all(importId, limit, offset) as { payload_json: string }[];
+          const items = rows.map((q) => JSON.parse(q.payload_json));
+          res.json(trimToByteBudget(items, total));
+          return;
+        }
+      }
+    } catch (err) {
+      console.error('Dataset part error:', err);
+      res.status(500).json({ error: 'Gagal memuat bagian data dari database server.' });
+    }
+  });
+
   app.get('/api/imports/:importId/dataset', standardJson, requireAuth, (req: AuthenticatedRequest, res: Response) => {
     try {
       const importId = String(req.params.importId || '');
@@ -553,23 +1000,7 @@ export function createApiApp() {
       }
 
       const allowPii = canAccessPii(req.user?.role);
-
-      const sheetRows = db.prepare(`SELECT * FROM workbook_sheets WHERE import_id = ?`).all(importId) as Record<string, unknown>[];
-      const sheets = sheetRows.map((s) => ({
-        sheetId: String(s.sheet_id),
-        importId: String(s.import_id),
-        sheetName: String(s.sheet_name),
-        category: String(s.category),
-        rowCount: Number(s.row_count) || 0,
-        colCount: Number(s.col_count) || 0,
-        headers: JSON.parse(String(s.headers_json || '[]')),
-        errorCount: Number(s.error_count) || 0,
-        emptyCellCount: Number(s.empty_cell_count) || 0,
-        hiddenRowCount: Number(s.hidden_row_count) || 0,
-        hiddenColCount: Number(s.hidden_col_count) || 0,
-        externalRefCount: Number(s.external_ref_count) || 0,
-        parseStatus: String(s.parse_status),
-      }));
+      const sheets = loadSheetList(importId);
 
       const sumRows = db.prepare(`SELECT * FROM summary_rows WHERE import_id = ?`).all(importId) as Record<string, unknown>[];
       const summaryRows = sumRows.map((sr) => ({

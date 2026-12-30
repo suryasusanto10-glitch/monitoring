@@ -66,11 +66,11 @@ async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
   }
 
   if (!res.ok) {
-    throw new ApiError(
-      String(json.error || `Permintaan gagal (status ${res.status}).`),
-      res.status,
-      json
-    );
+    const fallbackMsg =
+      res.status === 413
+        ? 'Ukuran data melebihi batas pengiriman server (status 413). Silakan coba muat ulang halaman lalu unggah kembali.'
+        : `Permintaan gagal (status ${res.status}).`;
+    throw new ApiError(String(json.error || fallbackMsg), res.status, json);
   }
   return json as T;
 }
@@ -122,6 +122,116 @@ export function apiCommitImport(bundle: ParsedWorkbookBundle) {
   });
 }
 
+export type ImportChunkKind =
+  | 'summaryRows'
+  | 'contracts'
+  | 'previousContracts'
+  | 'visits'
+  | 'kpiRecords'
+  | 'qualityIssues';
+
+export type DatasetPartKind = 'meta' | ImportChunkKind;
+
+const utf8Encoder = new TextEncoder();
+
+export function measureUtf8Bytes(text: string): number {
+  return utf8Encoder.encode(text).byteLength;
+}
+
+export function buildJsonChunks<T, P = unknown>(
+  items: T[],
+  options: {
+    maxBytes?: number;
+    maxItems?: number;
+    getPiiEntry?: (item: T) => { key: string; value: P } | null;
+  } = {}
+): Array<{ items: T[]; piiMap?: Record<string, P> }> {
+  const maxBytes = options.maxBytes ?? 1_000_000;
+  const maxItems = options.maxItems ?? 800;
+  const chunks: Array<{ items: T[]; piiMap?: Record<string, P> }> = [];
+  if (!items.length) return chunks;
+
+  let currentItems: T[] = [];
+  let currentPii: Record<string, P> | undefined = options.getPiiEntry ? {} : undefined;
+  let currentBytes = 64; // wrapper JSON overhead
+
+  for (const item of items) {
+    let itemBytes = measureUtf8Bytes(JSON.stringify(item)) + 2;
+    const piiEntry = options.getPiiEntry ? options.getPiiEntry(item) : null;
+    if (piiEntry) {
+      itemBytes += measureUtf8Bytes(JSON.stringify(piiEntry.key)) + measureUtf8Bytes(JSON.stringify(piiEntry.value)) + 4;
+    }
+
+    if (
+      currentItems.length > 0 &&
+      (currentItems.length >= maxItems || currentBytes + itemBytes > maxBytes)
+    ) {
+      chunks.push(currentPii ? { items: currentItems, piiMap: currentPii } : { items: currentItems });
+      currentItems = [];
+      currentPii = options.getPiiEntry ? {} : undefined;
+      currentBytes = 64;
+    }
+
+    currentItems.push(item);
+    if (piiEntry && currentPii) {
+      currentPii[piiEntry.key] = piiEntry.value;
+    }
+    currentBytes += itemBytes;
+  }
+
+  if (currentItems.length > 0) {
+    chunks.push(currentPii ? { items: currentItems, piiMap: currentPii } : { items: currentItems });
+  }
+  return chunks;
+}
+
+export function apiStartImport(payload: {
+  periodLabel: string;
+  fileName: string;
+  fileSizeBytes: number;
+  fileHash: string;
+  referenceDate: string;
+  sheets: SheetMetadata[];
+}) {
+  return request<{ importId: string }>('/api/imports/start', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function apiUploadImportChunk(
+  importId: string,
+  payload: {
+    kind: ImportChunkKind;
+    items: unknown[];
+    piiMap?: Record<string, unknown>;
+  }
+) {
+  return request<{ ok: boolean; inserted: number }>(
+    `/api/imports/${encodeURIComponent(importId)}/chunk`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function apiFinalizeImport(importId: string) {
+  return request<{
+    importId: string;
+    revision: number;
+    counts: {
+      sheets: number;
+      contracts: number;
+      previousContracts: number;
+      visits: number;
+      qualityIssues: number;
+    };
+  }>(`/api/imports/${encodeURIComponent(importId)}/finalize`, {
+    method: 'POST',
+  });
+}
+
 export interface DatasetResponse {
   importMeta: WorkbookImport;
   revision: number;
@@ -136,8 +246,39 @@ export interface DatasetResponse {
   qualityIssues: QualityIssue[];
 }
 
+export interface DatasetMetaPartResponse {
+  importMeta: WorkbookImport;
+  revision: number;
+  sheets: SheetMetadata[];
+  counts: Record<ImportChunkKind, number>;
+}
+
+export interface DatasetListPartResponse<T = unknown, P = unknown> {
+  items: T[];
+  pii?: Record<string, P>;
+  nextOffset: number | null;
+  total: number;
+}
+
 export function apiGetDataset(importId: string) {
   return request<DatasetResponse>(`/api/imports/${encodeURIComponent(importId)}/dataset`);
+}
+
+export function apiGetDatasetMetaPart(importId: string) {
+  return request<DatasetMetaPartResponse>(
+    `/api/imports/${encodeURIComponent(importId)}/dataset/part?kind=meta`
+  );
+}
+
+export function apiGetDatasetListPart<T = unknown, P = unknown>(
+  importId: string,
+  kind: ImportChunkKind,
+  offset: number,
+  limit = 400
+) {
+  return request<DatasetListPartResponse<T, P>>(
+    `/api/imports/${encodeURIComponent(importId)}/dataset/part?kind=${encodeURIComponent(kind)}&offset=${offset}&limit=${limit}`
+  );
 }
 
 export function apiDeleteImport(importId: string) {
