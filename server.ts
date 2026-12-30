@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import express, { type Request, type Response } from 'express';
 import { createServer as createViteServer } from 'vite';
 import { db, bumpDataRevision, getDataRevision, withTransaction } from './src/server/db.ts';
+import { seedInitialStaff } from './src/server/seedStaff.ts';
 import {
   createSession,
   hashPassword,
@@ -54,8 +55,10 @@ const IS_PROD = process.env.NODE_ENV === 'production';
 
 const VALID_ROLES = new Set<UserRole>(['admin', 'kacab', 'kanit', 'kolektor', 'viewer']);
 const VALID_STATUSES = new Set<UserStatus>(['active', 'inactive', 'pending']);
+const USERNAME_PATTERN = /^[a-z0-9._-]{3,40}$/;
 
 async function startServer() {
+  seedInitialStaff();
   const app = express();
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
@@ -77,17 +80,17 @@ async function startServer() {
 
   app.post('/api/auth/setup', standardJson, (req: Request, res: Response) => {
     try {
-      const { email, displayName, password } = (req.body || {}) as {
-        email?: string;
+      const { username, displayName, password } = (req.body || {}) as {
+        username?: string;
         displayName?: string;
         password?: string;
       };
-      const cleanEmail = String(email || '').trim().toLowerCase();
+      const cleanUsername = String(username || '').trim().toLowerCase();
       const cleanName = String(displayName || '').trim();
       const cleanPass = String(password || '');
 
-      if (!cleanEmail || !cleanEmail.includes('@')) {
-        res.status(400).json({ error: 'Masukkan alamat email yang valid.' });
+      if (!USERNAME_PATTERN.test(cleanUsername)) {
+        res.status(400).json({ error: 'Username hanya boleh huruf kecil, angka, titik, garis bawah, atau strip (3-40 karakter).' });
         return;
       }
       if (cleanName.length < 2) {
@@ -108,9 +111,9 @@ async function startServer() {
         const now = new Date().toISOString();
         const passwordHash = hashPassword(cleanPass);
         db.prepare(`
-          INSERT INTO users (uid, email, display_name, password_hash, role, status, collector_name, branch, created_at, updated_at)
-          VALUES (?, ?, ?, ?, 'admin', 'active', '', 'Gresik', ?, ?)
-        `).run(uid, cleanEmail, cleanName, passwordHash, now, now);
+          INSERT INTO users (uid, email, username, display_name, password_hash, role, status, collector_name, branch, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, 'admin', 'active', ?, 'Gresik', ?, ?)
+        `).run(uid, `user:${cleanUsername}`, cleanUsername, cleanName, passwordHash, cleanName, now, now);
 
         const session = createSession(uid);
         writeServerAuditLog({
@@ -127,7 +130,7 @@ async function startServer() {
       });
 
       if (!result) {
-        res.status(409).json({ error: 'Akun Administrator sudah pernah dibuat. Silakan masuk menggunakan email dan kata sandi Anda.' });
+        res.status(409).json({ error: 'Akun staf sudah tersedia. Silakan masuk menggunakan username dan kata sandi Anda.' });
         return;
       }
       res.status(201).json(result);
@@ -138,18 +141,20 @@ async function startServer() {
 
   app.post('/api/auth/login', standardJson, (req: Request, res: Response) => {
     try {
-      const { email, password } = (req.body || {}) as { email?: string; password?: string };
-      const cleanEmail = String(email || '').trim().toLowerCase();
+      const { username, password } = (req.body || {}) as { username?: string; password?: string };
+      const cleanUsername = String(username || '').trim().toLowerCase();
       const cleanPass = String(password || '');
 
-      if (!cleanEmail || !cleanPass) {
-        res.status(400).json({ error: 'Email dan kata sandi wajib diisi.' });
+      if (!cleanUsername || !cleanPass) {
+        res.status(400).json({ error: 'Username dan kata sandi wajib diisi.' });
         return;
       }
 
-      const row = db.prepare(`SELECT * FROM users WHERE email = ?`).get(cleanEmail) as Record<string, unknown> | undefined;
+      const row = cleanUsername.includes('@')
+        ? (db.prepare(`SELECT * FROM users WHERE LOWER(email) = ?`).get(cleanUsername) as Record<string, unknown> | undefined)
+        : (db.prepare(`SELECT * FROM users WHERE LOWER(username) = ?`).get(cleanUsername) as Record<string, unknown> | undefined);
       if (!row || !verifyPassword(cleanPass, String(row.password_hash))) {
-        res.status(401).json({ error: 'Email atau kata sandi tidak sesuai.' });
+        res.status(401).json({ error: 'Username atau kata sandi tidak sesuai.' });
         return;
       }
       if (String(row.status) !== 'active') {
@@ -194,20 +199,20 @@ async function startServer() {
 
   app.post('/api/users', standardJson, requireAuth, requireRole('admin'), (req: AuthenticatedRequest, res: Response) => {
     try {
-      const { email, displayName, password, role, collectorName } = (req.body || {}) as {
-        email?: string;
+      const { username, displayName, password, role, collectorName } = (req.body || {}) as {
+        username?: string;
         displayName?: string;
         password?: string;
         role?: string;
         collectorName?: string;
       };
-      const cleanEmail = String(email || '').trim().toLowerCase();
+      const cleanUsername = String(username || '').trim().toLowerCase();
       const cleanName = String(displayName || '').trim();
       const cleanPass = String(password || '');
-      const cleanRole = (String(role || 'kolektor') as UserRole);
+      const cleanRole = String(role || 'kolektor') as UserRole;
 
-      if (!cleanEmail || !cleanEmail.includes('@')) {
-        res.status(400).json({ error: 'Email staf tidak valid.' });
+      if (!USERNAME_PATTERN.test(cleanUsername)) {
+        res.status(400).json({ error: 'Username hanya boleh huruf kecil, angka, titik, garis bawah, atau strip (3-40 karakter).' });
         return;
       }
       if (cleanName.length < 2) {
@@ -223,18 +228,30 @@ async function startServer() {
         return;
       }
 
-      const existing = db.prepare(`SELECT uid FROM users WHERE email = ?`).get(cleanEmail);
+      const existing = db
+        .prepare(`SELECT uid FROM users WHERE LOWER(username) = ? OR LOWER(email) = ?`)
+        .get(cleanUsername, `user:${cleanUsername}`);
       if (existing) {
-        res.status(409).json({ error: 'Email tersebut sudah terdaftar.' });
+        res.status(409).json({ error: 'Username tersebut sudah terdaftar.' });
         return;
       }
 
       const uid = `usr_${crypto.randomBytes(6).toString('hex')}`;
       const now = new Date().toISOString();
       db.prepare(`
-        INSERT INTO users (uid, email, display_name, password_hash, role, status, collector_name, branch, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, 'active', ?, 'Gresik', ?, ?)
-      `).run(uid, cleanEmail, cleanName, hashPassword(cleanPass), cleanRole, String(collectorName || '').trim(), now, now);
+        INSERT INTO users (uid, email, username, display_name, password_hash, role, status, collector_name, branch, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, 'active', ?, 'Gresik', ?, ?)
+      `).run(
+        uid,
+        `user:${cleanUsername}`,
+        cleanUsername,
+        cleanName,
+        hashPassword(cleanPass),
+        cleanRole,
+        String(collectorName || cleanName).trim(),
+        now,
+        now
+      );
 
       writeServerAuditLog({
         actorUid: req.user!.uid,
@@ -243,7 +260,7 @@ async function startServer() {
         action: 'UPDATE_ROLE',
         resourceType: 'user',
         resourceId: uid,
-        summary: `Menambahkan akun staf ${cleanName} (${cleanRole}).`,
+        summary: `Menambahkan akun staf ${cleanName} (${cleanUsername}, ${cleanRole}).`,
       });
 
       const row = db.prepare(`SELECT * FROM users WHERE uid = ?`).get(uid) as Record<string, unknown>;

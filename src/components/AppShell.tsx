@@ -21,7 +21,6 @@ import {
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { NAV_ITEMS, ROLE_LABELS, canImportData } from '../lib/constants';
-import { PWAInstallButton } from './PWAInstallButton';
 import { SyncStatusBar } from './SyncStatusBar';
 import { ViewModeToggle } from './ViewModeToggle';
 import type { NavSectionId } from '../types/collection';
@@ -119,7 +118,6 @@ export function AppShell({ children }: { children: ReactNode }) {
           {renderNavList(true)}
 
           <div className="p-3.5 xl:p-4 border-t border-white/10 space-y-2.5 shrink-0">
-            <PWAInstallButton variant="sidebar" />
             <div className="pt-0.5 min-w-0">
               <p className="text-xs font-medium text-white truncate">{profile?.displayName || '—'}</p>
               <p className="text-[11px] text-slate-400 truncate">
@@ -152,7 +150,6 @@ export function AppShell({ children }: { children: ReactNode }) {
                 {activeImport ? `Periode: ${activeImport.periodLabel}` : 'Menunggu impor awal'}
               </span>
               <ViewModeToggle />
-              <PWAInstallButton />
               {canImportData(profile?.role) && (
                 <button
                   type="button"
@@ -219,7 +216,6 @@ export function AppShell({ children }: { children: ReactNode }) {
                     <span className="text-[11px] text-slate-400">Mode Tampilan</span>
                     <ViewModeToggle variant="dark" />
                   </div>
-                  <PWAInstallButton variant="sidebar" />
                   <div>
                     <p className="text-xs font-medium text-white truncate">{profile?.displayName || '—'}</p>
                     <p className="text-[11px] text-slate-400 truncate">

@@ -85,17 +85,17 @@ export function apiAuthStatus() {
   return request<{ needsSetup: boolean }>('/api/auth/status');
 }
 
-export function apiSetupAdmin(email: string, displayName: string, password: string) {
+export function apiSetupAdmin(username: string, displayName: string, password: string) {
   return request<AuthResponse>('/api/auth/setup', {
     method: 'POST',
-    body: JSON.stringify({ email, displayName, password }),
+    body: JSON.stringify({ username, displayName, password }),
   });
 }
 
-export function apiLogin(email: string, password: string) {
+export function apiLogin(username: string, password: string) {
   return request<AuthResponse>('/api/auth/login', {
     method: 'POST',
-    body: JSON.stringify({ email, password }),
+    body: JSON.stringify({ username, password }),
   });
 }
 
@@ -208,7 +208,7 @@ export function apiGetUsers() {
 }
 
 export function apiCreateUser(payload: {
-  email: string;
+  username: string;
   displayName: string;
   password: string;
   role: UserRole;

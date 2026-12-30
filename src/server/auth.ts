@@ -45,9 +45,16 @@ export function revokeSession(tokenHash: string): void {
 }
 
 export function rowToUserProfile(row: Record<string, unknown>): UserProfile {
+  const rawEmail = String(row.email || '');
+  const username = row.username
+    ? String(row.username)
+    : rawEmail.startsWith('user:')
+      ? rawEmail.slice('user:'.length)
+      : rawEmail;
   return {
     uid: String(row.uid),
-    email: String(row.email || ''),
+    username,
+    email: rawEmail.startsWith('user:') ? undefined : rawEmail,
     displayName: String(row.display_name || ''),
     role: String(row.role || 'kolektor') as UserRole,
     status: String(row.status || 'active') as UserStatus,

@@ -19,7 +19,7 @@ export function AdminAuditView() {
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
   const [newName, setNewName] = useState('');
-  const [newEmail, setNewEmail] = useState('');
+  const [newUsername, setNewUsername] = useState('');
   const [newPass, setNewPass] = useState('');
   const [newRole, setNewRole] = useState<UserRole>('kolektor');
   const [newCollector, setNewCollector] = useState('');
@@ -54,13 +54,13 @@ export function AdminAuditView() {
     try {
       await apiCreateUser({
         displayName: newName.trim(),
-        email: newEmail.trim(),
+        username: newUsername.trim(),
         password: newPass,
         role: newRole,
         collectorName: newCollector.trim(),
       });
       setNewName('');
-      setNewEmail('');
+      setNewUsername('');
       setNewPass('');
       setNewCollector('');
       setSuccessMsg('Akun staf berhasil ditambahkan ke server pusat.');
@@ -113,11 +113,13 @@ export function AdminAuditView() {
               className="min-h-[44px] px-3 rounded-xl border border-slate-300 text-xs"
             />
             <input
-              type="email"
+              type="text"
+              autoCapitalize="none"
+              autoCorrect="off"
               required
-              value={newEmail}
-              onChange={(e) => setNewEmail(e.target.value)}
-              placeholder="email@cabang-gresik.id"
+              value={newUsername}
+              onChange={(e) => setNewUsername(e.target.value)}
+              placeholder="Username (cth: budi.santoso)"
               className="min-h-[44px] px-3 rounded-xl border border-slate-300 text-xs"
             />
             <input
@@ -162,7 +164,7 @@ export function AdminAuditView() {
             <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
               <tr>
                 <th className="py-2.5 px-4 font-semibold">Nama</th>
-                <th className="py-2.5 px-4 font-semibold">Email</th>
+                <th className="py-2.5 px-4 font-semibold">Username</th>
                 <th className="py-2.5 px-4 font-semibold">Peran</th>
                 <th className="py-2.5 px-4 font-semibold">Status</th>
                 <th className="py-2.5 px-4 font-semibold">Edit ABR N</th>
@@ -177,7 +179,7 @@ export function AdminAuditView() {
                 return (
                   <tr key={u.uid}>
                     <td className="py-2.5 px-4 font-medium text-slate-900 whitespace-nowrap">{u.displayName}</td>
-                    <td className="py-2.5 px-4 font-mono text-slate-600 whitespace-nowrap">{u.email || '—'}</td>
+                    <td className="py-2.5 px-4 font-mono text-slate-600 whitespace-nowrap">{u.username || u.email || '—'}</td>
                     <td className="py-2.5 px-4">
                       <select
                         aria-label={`Peran untuk ${u.displayName}`}

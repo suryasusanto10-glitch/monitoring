@@ -3,6 +3,7 @@ export type UserStatus = 'active' | 'inactive' | 'pending';
 
 export interface UserProfile {
   uid: string;
+  username?: string;
   email?: string;
   displayName: string;
   role: UserRole;

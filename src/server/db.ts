@@ -17,6 +17,7 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS users (
     uid TEXT PRIMARY KEY,
     email TEXT UNIQUE NOT NULL,
+    username TEXT,
     display_name TEXT NOT NULL,
     password_hash TEXT NOT NULL,
     role TEXT NOT NULL DEFAULT 'kolektor',
@@ -233,6 +234,13 @@ db.exec(`
     timestamp TEXT NOT NULL
   );
 `);
+
+// Safe migration for pre-existing SQLite databases lacking the `username` column.
+const userCols = db.prepare(`PRAGMA table_info(users)`).all() as Array<{ name: string }>;
+if (!userCols.some((col) => col.name === 'username')) {
+  db.exec(`ALTER TABLE users ADD COLUMN username TEXT;`);
+}
+db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(username);`);
 
 export function getDataRevision(): number {
   const row = db.prepare(`SELECT value FROM meta_state WHERE key = 'data_revision'`).get() as { value: string } | undefined;
